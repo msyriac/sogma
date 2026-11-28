@@ -1,18 +1,52 @@
-import time, contextlib
+import time, contextlib, os, re
 import numpy as np
-from pixell import utils, colors, bunch, fft
+from pixell import utils, colors, bunch, fft, config
 from . import device
 from .logging import L
 
-class RecoverableError(Exception): pass
-
 def round_up  (n, b): return (n+b-1)//b*b
 def round_down(n, b): return n//b*b
+
+def maybearr(arr, dtype=None, order=None, copy=None, like=None):
+	if arr is None: return None
+	ap = device.anypy(arr)
+	return ap.asarray(arr, dtype=dtype, order=order, copy=copy, like=like)
+
+def parse_slice(string): return eval("np.s_[%s]" % string)
+
+def parse_detids(detids):
+	info = np.zeros(len(detids), [("wafer","U8"),("band","U4"),("hex","U1"),("row","i"),("col","i"),("AB","U1")]).view(np.recarray)
+	info.wafer, _, rest = np.strings.partition(detids, "_")
+	info.band = np.strings.slice(rest, 0, 4)
+	info.hex  = np.strings.slice(rest, 5, 6)
+	info.row  = np.strings.slice(rest, 7, 9).astype(int)
+	info.col  = np.strings.slice(rest,10,12).astype(int)
+	info.AB   = np.strings.slice(rest,12,13)
+	return info
+
+def find_groups(arr):
+	uvals, order, edges = utils.find_equal_groups_fast(arr)
+	return uvals, [order[edges[i]:edges[i+1]] for i,uval in enumerate(uvals)]
+
+def find_band_index(detinfo):
+	"""For each detector in bandinfo, return which index in the list of bands its wafer has it belongs to"""
+	# First loop over wafers
+	bandind = np.zeros(len(detinfo),int)
+	wafers, wgroups = find_groups(detinfo.wafer)
+	for wafer, wgroup in zip(wafers, wgroups):
+		# Label each wafer's members by its band
+		_, bandind[wgroup] = np.unique(detinfo.band[wgroup], return_inverse=True)
+	return bandind
+
+def blockify(tod, bsize=10):
+	nblock = tod.shape[-1]//bsize
+	return tod[...,:nblock*bsize].reshape(tod.shape[:-1]+(nblock,bsize))
 
 def apply_window(tod, nsamp, exp=1):
 	"""Apply a cosine taper to each end of the TOD."""
 	if nsamp <= 0: return
 	ap = device.anypy(tod)
+	nsamp   = min(nsamp, tod.shape[-1]//2)
 	taper   = 0.5*(1-ap.cos(ap.arange(1,nsamp+1)*ap.pi/nsamp))
 	taper **= exp
 	tod[...,:nsamp]  *= taper
@@ -32,6 +66,46 @@ def cumsum0(vals, endpoint=False):
 	if endpoint: res[1:] = ap.cumsum(vals)
 	else:        res[1:] = ap.cumsum(vals[:-1])
 	return res
+
+def detsum_ps(ftod):
+	"""Given complex ftod[:,:], return the equivalent of
+	np.sum(np.abs(ftod)**2,0), but without creating large
+	temporaries."""
+	ap   = device.anypy(ftod)
+	ps   = ap.linalg.norm(ftod,axis=0)
+	ps **= 2
+	return ps
+
+def detmean_ps(ftod):
+	ps  = detsum_ps(ftod)
+	ps /= 2*ftod.shape[0]
+	return ps
+
+def multi_cov(a, b):
+	"""Calculates the covariance of a and b over the last axis.
+	They must have the same shape. No broadcasting is done.
+	Will not produce large intermediates as long as pre-dimensions
+	do not have non-trivial strides"""
+	ap    = device.anypy(a)
+	rtype = utils.real_dtype(a.dtype)
+	ra    = a.view(rtype)
+	rb    = b.view(rtype)
+	cov   = ap.einsum("...i,...i->...", ra, rb)
+	cov  /= a.shape[-1]
+	return cov
+
+def between_inplace(x, v1, v2):
+	"""For each element in x, replace it with 0/1 if that element
+	is inside/outside the range (v1,v2) while allocating no new arrays.
+	v1 and v2 are assumed to be plain numbers, not arrays.
+	Yes, x is overwritten with the result."""
+	ap  = device.anypy(x)
+	mid = (v2+v1)/2
+	rad = (v2-v1)/2
+	x  -= mid
+	ap.abs(x, out=x)
+	ap.less(x, rad, out=x)
+	return x
 
 def split_ranges(dets, starts, lens, maxlen):
 	# Vectorized splitting of detector ranges into subranges.
@@ -62,6 +136,21 @@ def mask2range(mask):
 	stop   = ap.where(diffs<0)[0]
 	return np.array([start,stop]).T
 
+def pad(arr, n, mode="zero"):
+	if n == 0: return arr
+	N = arr.shape[-1]
+	# Not on gpu, not memory-optimized
+	oarr = np.pad(arr, [(0,0)]*(arr.ndim-1)+[(0,n)])
+	if   mode == "zero": pass
+	elif mode == "trend":
+		slope = (arr[...,-1]-arr[...,0])/(arr.shape[-1]-1)
+		oarr[...,N:] = arr[...,-1,None] + np.arange(1,1+n)*slope[...,None]
+	elif mode == "constant":
+		oarr[...,N:] = arr[...,-1,None]
+	else:
+		raise ValeError("Unknown pad mode '%s'" % str(mode))
+	return oarr
+
 @contextlib.contextmanager
 def leakcheck(dev, msg):
 	try:
@@ -75,9 +164,10 @@ def leakcheck(dev, msg):
 		m2 = dev.memuse()
 		L.print("%sleak %8.4f MB %s%s" % (colors.lbrown, (m2-m1)/1024**2, msg, colors.reset), level=2)
 
-def legbasis(order, n, ap=np):
-	x   = ap.linspace(-1, 1, n, dtype=np.float32)
-	out = ap.zeros((order+1, n),dtype=np.float32)
+# These have norm 2/(2i+1)
+def legbasis(order, n, ap=np, dtype=np.float32):
+	x   = ap.linspace(-1, 1, n, dtype=dtype)
+	out = ap.zeros((order+1, n),dtype=dtype)
 	out[0] = 1
 	if order>0:
 		out[1] = x
@@ -148,6 +238,17 @@ def safe_invert_ivar(ivar, tol=1e-6):
 	iivar[good] = 1/ivar[good]
 	return iivar
 
+def remove_nan(a):
+	"""Sets nans and infs to 0 in an array in-place. Should have no memory overhead.
+	Also returns the array for convenience."""
+	ap = device.anypy(a)
+	return ap.nan_to_num(a, copy=False, nan=0, posinf=0, neginf=0)
+def without_nan(a):
+	"""Returns a copy of a with nans and infs set to 0. The original
+	array is not modified."""
+	ap = device.anypy(a)
+	return ap.nan_to_num(a, copy=True, nan=0, posinf=0, neginf=0)
+
 # Runs at 0.45 ms per tile on the cpu and 0.03 ms per tile on the gpu.
 # This is much faster than calling the standard linear algebra functions,
 # but still quite slow. The full LAT area has 100k tiles, which would take
@@ -182,14 +283,16 @@ def safe_invert_div(div, tol=1e-3):
 
 def safe_invert_prec(prec):
 	if   prec.ndim == 3: return safe_invert_ivar(prec)
+	if   prec.ndim == 4: return safe_invert_ivar(prec)
 	elif prec.ndim == 5: return safe_invert_div (prec)
-	else: raise ValueError("prec must be [ntile,ty,tx] (ivar form) or [ntile,3,3,ty,tx] (div form)")
+	else: raise ValueError("prec must be [ntile,ty,tx] (ivar form), [ntile,3,ty,tx] (diag form) or [ntile,3,3,ty,tx] (div form)")
 
 def apply_prec(prec, gmap):
 	ap = device.anypy(prec)
 	if   prec.ndim == 3: return prec[:,None]*gmap
+	elif prec.ndim == 4: return prec*gmap
 	elif prec.ndim == 5: return ap.einsum("tabyx,tbyx->tayx", prec, gmap)
-	else: raise ValueError("prec must be [ntile,ty,tx] (ivar form) or [ntile,3,3,ty,tx] (div form)")
+	else: raise ValueError("prec must be [ntile,ty,tx] (ivar form) or [ntile,3,ty,tx] (diag form) [ntile,3,3,ty,tx] (div form)")
 
 # Want something like DataSet or AxisManager that's low-overhead
 # while being able to wrap multiple types of data, ideally without
@@ -224,117 +327,15 @@ def apply_prec(prec, gmap):
 # until later. This would avoid expensive calculations and copying of data
 # as field after field is added.
 
-def demodulate(data, frel=2, comps="TQU", dev=None):
-	if "hwp" not in data or data.hwp is None:
-		raise ValueError("Cannot demodulate without HWP angles")
-	if dev is None: dev = device.get_device()
-	ncomp        = len(comps)
-	ndet, insamp = data.tod.shape
-	duration     = data.ctime[-1]-data.ctime[0]
-	srate        = duration/(insamp-1)
-	# Estimate hwp rotation speed. A bit inefficient, but we don't
-	# require it to be unwound. Should I guarantee that it's unwound
-	# after calibration? The disadvantage is that this reduces precision,
-	# since float32 has 7 digits of precision, and the integer part can
-	# take up 3-4 of those digits, leaving only 3-4 for the important
-	# fractional part. To avoid this, the hwp angle would need to be
-	# double precision.
-	diffs = dev.np.diff(hwp)
-	fhwp  = dev.np.mean(diffs[dev.np.abs(diffs)<dev.np.pi])/srate
-	# Compare the current nyquist frequency with the target nyquist frequency
-	# to find our ideal downsampling factor. Currently only integer downsampling
-	# is supported
-	ofmax   = frel*fhwp
-	ifmax   = srate/2
-	down    = utils.nint(ifmax/ofmax*1.1)
-	onsamp  = (insamp+down-1)//down
-	# Prepare our output detectors. Our output data will have 2 or 3 times
-	# as many detectors as we started with, since demodulation lets us recover
-	# a T, Q and U-timestream from a single detector.
-	assert comps == "TQU" or comps == "QU"
-	detnames = []
-	modfuns  = []
-	if "T"  in comps:
-			detnames.append(np.char.add(data.dets, "_one"))
-			modfuns .append(lambda x:dev.np.full_like(x, 0.5))
-	if "QU" in comps:
-			detnames.append(np.char.add(data.dets, "_cos"))
-			detnames.append(np.char.add(data.dets, "_sin"))
-			modfuns .append(dev.np.cos)
-			modfuns .append(dev.np.sin)
-	ndup  = len(modfuns)
-	odets = np.char.concatenate(detnames)
-	# Construct an output data with the given downsampling and detector duplication
-	odata = bunch.Bunch()
-	odata.dets  = odets
-	odata.ctime = data.ctime[::down]
-	odata.hwp   = data.hwp[::down]
-	odata.point_offset = utils.repeat(data.point_offset, ndup, axis=0)
-	odata.polangle  = np.zeros(   len(odets) , data.tod.dtype) # filled below
-	odata.response  = np.zeros((2,len(odets)), data.tod.dtype) # folled below
-	odata.boresight = data.boresight[:,::down]
-	odata.cuts      = detdup_cuts(downsample_cuts(data.cuts, down), ndet, ndup)
-	odata.tod   = dev.np.zeros((len(odets),onsamp),data.tod.dtype)
-	# TODO: Think about how to handle gpu memory allocation here.
-	# There are three big arrays involved:
-	# * input tod
-	# * modulated input tod
-	# * ft of modulated input tod
-	# The outputs are much smaller.
-	# After all the loading is done, none of these big arrays will be needed
-	# any more.
-	# For now, I'll just use the heap
-	# Ok, here comes the actual demodulation part
-	for i, fun in enumerate(modfuns):
-		carrier = fun(4*data.hwp).astype(data.tod.dtype)
-		ftod    = dev.rfft(data.tod*carrier)
-		# This step actually perform the filtering/downsampling
-		ftod    = ftod[:,:onsamp//2+1].copy()
-		ftod   *= 2/insamp
-		dev.irfft(ftod, odata.tod[i*ndet:(i+1)*ndet])
-	# TODO: gapfill and deslope
-	# Update the polangle and response
-	iQ = np.cos(2*data.polangle)
-	iU = np.sin(2*data.polangle)
-	# T-detectors have response [1,0,0]
-	if comps == "TQU": odata.response[0,:ndet] = 1
-	elif comps != "QU": raise ValueError("Only comps='TQU' and comps='QU' supported")
-	# cos-detectors have response [0,+detQ,-detU]
-	# Equivalent to -ang
-	odata.polangle[-2*ndet:-ndet] = -data.polangle
-	# sin-detectors have response [0,+detU,+detQ]
-	# Equivalent to (-(2*ang-pi/4)+pi/4)/2 = pi/4-ang
-	odata.polangle[-ndet:] = np.pi/4-data.polangle
-	odata.response[1,-2*ndet:] = 1
-	return odata
-
-def simplify_cuts(cuts):
-	"""Return a new cuts with overlapping regions merged"""
-	# I came up with a vectorized implementation of this, but it
-	# was fragile, assuming that multiple short cuts couldn't be inside
-	# one long cut. That's unliekly to happen, but I prefer a correct,
-	# readable implementation, especially for something that's probably going
-	# to be fast enough anyway.
-	if len(cuts) == 0: return cuts
-	ocuts = []
-	d,s,n = cuts[0]
-	for d2,s2,n2 in cuts[1:]:
-		if d2 != d or s2 > s+n:
-			ocuts.append((d,s,n))
-		else:
-			n = max(s+n,s2+n2)-s
-	ocuts.append((d,s,n))
-	return np.array(ocuts)
-
-def downsample_cuts(cuts, down):
-	"""Downsample cuts, cutting any osample that's even partially cut in the input"""
-	# cuts are [[det,start,len],...]
-	ocuts = np.zeros_like(cuts)
-	ocuts[:,0] = cuts[:,0]
-	ocuts[:,1] = cuts[:,1]//down
-	ocuts[:,2] = (cuts[:,1]+ocuts[:,2]-1)//down-ocuts[:,1]+1
-	ocuts      = simplify_cuts(ocuts)
-	return ocuts
+def find_last_crossing(hwp, ref, period=2*np.pi):
+	"""Find the last sample where hwp moves past its initial value,
+	ignoring period jumps. Raises an IndexError if there are no crossings"""
+	ap    = device.anypy(hwp)
+	dists = hwp-ref
+	dsign = ap.diff(ap.sign(dists))
+	jump  = ap.abs(ap.diff(hwp)) > period/2
+	crossings= ap.where((dsign!=0)&~jump)[0]
+	return crossings[-1]
 
 def detdup_cuts(cuts, ndet, ndup):
 	ncut  = len(cuts)
@@ -343,7 +344,7 @@ def detdup_cuts(cuts, ndet, ndup):
 		ocut[i*ncut:(i+1)*ncut,0] += i*ndet
 	return ocuts
 
-def find_scan_periods(obsinfo, ttol=7200, atol=2*utils.degree, mindur=0):
+def find_scan_periods(obsinfo, ttol=7200, atol=2*utils.degree, mindur=0, maxdur=None):
 	"""Given an obsinfo as returned by a loader.query(), return the set
 	of contiguous scanning periods in the form [:,{ctime_from,ctime_to}].
 
@@ -384,6 +385,15 @@ def find_scan_periods(obsinfo, ttol=7200, atol=2*utils.degree, mindur=0):
 	# 0pre: 000010001000
 	# cum:  000011112222
 	labels  = np.cumsum(jumps)
+	if maxdur is not None:
+		# Apply maxdur limit. Get the time since the start of each
+		linds   = np.arange(np.max(labels)+1)
+		t1s     = ndimage.minimum(t1, labels, linds)
+		trel    = t2 - t1s[labels]
+		# New sublabel for each multiple of this above maxdur
+		sublabs = utils.floor(trel/maxdur)
+		# Use this to construct final labels
+		labels  = utils.label_multi([labels,sublabs])
 	linds   = np.arange(np.max(labels)+1)
 	t1s     = ndimage.minimum(t1, labels, linds)
 	t2s     = ndimage.maximum(t2, labels, linds)
@@ -414,9 +424,9 @@ def find_period_gaps(periods, ttol=60):
 
 def detwise_axb(tod, x, a=None, b=None, one=1, inplace=False, tod_mul=0, abmul=1, adjoint=False, dev=None):
 	if dev is None: dev = device.get_device()
-	if tod.dtype != np.float32: raise ValueError("Only float32 supported")
 	if not inplace: tod = tod.copy()
 	ndet, nsamp = tod.shape
+	stride = tod.strides[-2]//tod.strides[-1]
 	B    = dev.np.empty([2,nsamp],dtype=tod.dtype) # [{a,b},nsamp]
 	B[0] = x
 	B[1] = one
@@ -427,7 +437,7 @@ def detwise_axb(tod, x, a=None, b=None, one=1, inplace=False, tod_mul=0, abmul=1
 		# tod      = tod_mul*otod
 		# transposed: coeffs' = abmul*otod.dot(B')
 		coeffs = dev.np.zeros((2,ndet), tod.dtype) # [{a,b},ndet]
-		dev.lib.sgemm("T", "N", ndet, 2, nsamp, abmul, tod, nsamp, B, nsamp, 0, coeffs, ndet)
+		dev.lib.gemm("T", "N", ndet, 2, nsamp, abmul, tod, stride, B, nsamp, 0, coeffs, ndet)
 		if tod_mul != 1: tod *= tod_mul
 	else:
 		# otod = abmul*coeffs.T.dot(B) + tod_mul*tod
@@ -435,12 +445,13 @@ def detwise_axb(tod, x, a=None, b=None, one=1, inplace=False, tod_mul=0, abmul=1
 		# In standard form
 		# [otod] = [abmul*B' tod_mul*I] [coeffs tod]'
 		coeffs = dev.np.array([a,b]) # [{a,b},ndet]
-		dev.lib.sgemm("N", "T", nsamp, ndet, 2, abmul, B, nsamp, coeffs, ndet, tod_mul, tod, nsamp)
+		dev.lib.gemm("N", "T", nsamp, ndet, 2, abmul, B, nsamp, coeffs, ndet, tod_mul, tod, stride)
 	return tod, coeffs[0], coeffs[1]
 
-def deslope(signal, v1=None, v2=None, w=10, inplace=False, n=None, dev=None, external_v=False, return_edges=False):
+def deslope(signal, v1=None, v2=None, w=10, inplace=False, n=None, npad=None, dev=None, external_v=False, return_edges=False):
 	if dev  is None: dev  = device.get_device()
-	if n    is None: n    = signal.shape[-1]
+	if npad is None: npad = 0
+	if n    is None: n    = signal.shape[-1]-npad
 	if not inplace: signal = signal.copy()
 	# Allow us to work on other arrays than 2d.
 	pre, nsamp = signal.shape[:-1], signal.shape[-1]
@@ -454,6 +465,7 @@ def deslope(signal, v1=None, v2=None, w=10, inplace=False, n=None, dev=None, ext
 	one = dev.np.full(nsamp, 1, dtype=signal.dtype)
 	one[n:] = 0
 	otod = detwise_axb(signal, x, v2-v1, v1, one=one, tod_mul=1, abmul=-1, dev=dev, inplace=True)[0]
+	otod[:,n:] = 0
 	# Restore to original shape
 	otod = otod.reshape(pre+(nsamp,))
 	v1   = v1.reshape(pre)
@@ -491,6 +503,34 @@ def adjoint_deslope(otod, v1, v2, w=10, inplace=False, n=None, dev=None, externa
 	if return_edges: return signal, v1, v2
 	else: return signal
 
+def deoffset(signal, inplace=False, bsize=1000, n=None, dev=None):
+	"""Subtract a robust mean per detector"""
+	if dev  is None: dev   = device.get_device()
+	if n    is None: n     = signal.shape[-1]
+	if not inplace: signal = signal.copy()
+	btod = blockify(signal[...,:n], bsize=bsize)
+	offs = dev.np.median(dev.np.mean(btod,-1),-1)
+	signal -= offs[...,None]
+	return signal
+
+def common_deslope(signal, v1=None, v2=None, w=10, inplace=False, n=None, dev=None, external_v=False, return_edges=False):
+	"""Deslope the common mode, rather than individually per detector like
+	deslope() does. This avoids introducing slopes in the detector-relative
+	signal. Note that this means that each individual detector won't
+	necessarily be periodic, so this should be followed by apodization."""
+	if dev  is None: dev   = device.get_device()
+	if n    is None: n     = signal.shape[-1]
+	if not inplace: signal = signal.copy()
+	# Measure edge values
+	if not external_v:
+		v1 = dev.np.median(dev.np.mean(signal[:, :w],1))
+		v2 = dev.np.median(dev.np.mean(signal[:,n-w:n],1))
+	# Build a basis that ignores the padded area
+	trend   = linspace(v1, v2, n, pad=signal.shape[-1]-n, dtype=signal.dtype, dev=dev)
+	signal -= trend
+	if return_edges: return signal, v1, v2
+	else: return signal
+
 def linspace(start, stop, num=50, pad=0, endpoint=True, dtype=None, dev=None):
 	if dev is None: dev = device.get_device()
 	res = dev.np.linspace(start, stop, num=num, endpoint=endpoint, dtype=dtype)
@@ -511,6 +551,16 @@ def downgrade(tod, bsize, inclusive=False, op=None):
 	if nblock > nwhole: otod[...,-1] = op(tod[...,nwhole*bsize:],-1)
 	return otod
 
+def decimate_tod(tod, step, mul=32, contiguous=True):
+	"""Decimate array tod along the last array, and also truncate it to make it
+	a multiple of mul along that axis. Unless contiguous is false, the array
+	will be made C-contiguous"""
+	ap  = device.anypy(tod)
+	tod = tod[...,::step]
+	tod = tod[...,:tod.shape[-1]//mul*mul]
+	if contiguous: tod = ap.ascontiguousarray(tod)
+	return tod
+
 def linint(arr, x):
 	ap = device.anypy(arr)
 	ix = ap.floor(x).astype(int)
@@ -528,77 +578,19 @@ def logint(arr, x):
 	larr = ap.log(arr)
 	return ap.exp(larr[...,ix]*(1-rx) + larr[...,ix+1]*rx)
 
-def obs_group_size(obsinfo, groups, inds=None, sampranges=None):
-	if inds is None: inds = np.arange(len(groups))
-	if sampranges is None:
-		return np.array([np.sum(obsinfo.ndet[groups[i]]*obsinfo.nsamp[groups[i]]) for i in inds])
-	else:
-		nsamps = sampranges[:,1]-sampranges[:,0]
-		return np.array([np.sum(obsinfo.ndet[groups[i]])*nsamps[i] for i in inds])
-
-def obs_group_dur(obsinfo, groups, inds=None, sampranges=None):
-	if inds is None: inds = np.arange(len(groups))
-	# duration from first member of group. This assumes that a group doesn't
-	# contain multiple time-ranges
-	durs = np.array([obsinfo.dur[groups[i][0]] for i in inds])
-	if sampranges is not None:
-		nsamps = sampranges[:,1]-sampranges[:,0]
-		tfracs = np.array([nsamps[i]/obsinfo.nsamp[groups[i][0]] for i in inds])
-		durs  *= tfracs
-	return durs
-
-def time_split(obsinfo, joint, maxsize=None, maxdur=None):
-	"""Split obs groups defined by joint.{groups,names,bands,sampranges,joint}
-	into subranges so that the total ndet*nsamp size of each is no larger than
-	maxsize. This can be needed due to memory constraints."""
-	nsplits = np.ones(len(joint.groups), int)
-	if maxsize is not None:
-		# calculate the total size of each group
-		sizes  = obs_group_size(obsinfo, joint.groups, sampranges=joint.sampranges)
-		# number of time splits for each
-		nsplits= np.maximum(nsplits, utils.floor(sizes/maxsize)+1)
-	if maxdur is not None:
-		durs   = obs_group_dur(obsinfo, joint.groups, sampranges=joint.sampranges)
-		nsplits= np.maximum(nsplits, utils.floor(durs/maxdur)+1)
-	# Do the split
-	ojoint = bunch.Bunch(groups=[], names=[], sampranges=[],
-		bands=joint.bands, nullbands=joint.nullbands, joint=joint.joint)
-	for gi, (group, name, nsplit) in enumerate(zip(joint.groups, joint.names, nsplits)):
-		# Need the number of samples the group covers. Will assume good time alignment
-		if joint.sampranges is None:
-			i0    = 0
-			nsamp = np.max(obsinfo.nsamp[group])
-		else:
-			i0    = joint.sampranges[gi,0]
-			nsamp = joint.sampranges[gi,1]-joint.sampranges[gi,0]
-		for si in range(nsplit):
-			i1 = i0 + si*nsamp//nsplit
-			i2 = i0 + (si+1)*nsamp//nsplit
-			oname = "%s:split%d" % (name,si)
-			ojoint.groups.append(group)
-			ojoint.names.append(oname)
-			ojoint.sampranges.append((i1,i2))
-	ojoint.sampranges = np.array(ojoint.sampranges)
-	return ojoint
-
-def select_groups(joint, inds):
-	return bunch.Bunch(
-		groups = [joint.groups[i] for i in inds],
-		names  = [joint.names[i]  for i in inds],
-		sampranges=np.array([joint.sampranges[i] for i in inds]),
-		bands=joint.bands, nullbands=joint.nullbands, joint=joint.joint)
-
 def alloc_rfft(ishape, idtype, axes=[-1], dev=None, pool=None):
-	if dev  is None: dev  = device.get_device()
-	if pool is None: pool = dev.np
+	if pool is None:
+		if dev is None: dev = device.get_device()
+		pool = dev.np
 	ctype  = np.result_type(idtype, 0j)
 	oshape = fft.rfft_shape(ishape, axes=axes)
 	ft     = pool.empty(oshape, ctype)
 	return ft
 
 def alloc_irfft(ishape, idtype,  axes=[-1], n=None, dev=None, pool=None):
-	if dev  is None: dev  = device.get_device()
-	if pool is None: pool = dev.np
+	if pool is None:
+		if dev is None: dev = device.get_device()
+		pool = dev.np
 	rtype  = np.zeros(1, idtype).real.dtype
 	oshape = fft.irfft_shape(ishape, axes=axes, n=n)
 	tod    = pool.empty(oshape, rtype)
@@ -632,13 +624,15 @@ def fourier_resample(itod, otod, normalize=False, nofft=False, ipool=None, opool
 			otod /= norm
 	return otod
 
+def get_srate(ctime): return (len(ctime)-1)/(ctime[-1]-ctime[0])
+
 def jacobi(tod, op, iop=lambda x:x, niter=4):
 	res = op(tod)
 	for it in range(niter):
 		res += op(tod-iop(res))
 	return res
 
-def lowpass(tod, fknee, alpha=-8, srate=1, dev=None, pool=None, inplace=False):
+def lowpass(tod, fknee, alpha=8, srate=1, dev=None, pool=None, inplace=False):
 	if dev is None: dev = device.get_device()
 	if not inplace: tod = tod.copy()
 	ft  = alloc_rfft(tod.shape, tod.dtype, dev=dev, pool=pool)
@@ -649,6 +643,9 @@ def lowpass(tod, fknee, alpha=-8, srate=1, dev=None, pool=None, inplace=False):
 	ft *= flt / tod.shape[-1]
 	dev.lib.irfft(ft, tod)
 	return tod
+
+def highpass(tod, fknee, alpha=8, srate=1, dev=None, pool=None, inplace=False):
+	return lowpass(tod, fknee, alpha=-alpha, srate=srate, dev=dev, pool=pool, inplace=inplace)
 
 def svd_filter(tod, eiglim=1e-3, dev=None):
 	if dev is None: dev = device.get_device()
@@ -710,7 +707,7 @@ def estimate_atm_tod(tod, cut=None, srate=400, fmax=10, fmin=0.05, niter=None, e
 	ndet, nsamp = tod.shape
 	# 1. Start with simple gapfilling, so we don't have potentially huge values
 	#    messing things up
-	cut.gapfill(tod)
+	cut.gapfill(tod, dev=dev)
 	# 2. Downsample to target fmax. This not only greatly reduces our
 	#    resource requirements, it also protects us from whtie noise leakage
 	n     = utils.floor(tod.shape[1]*fmax/(srate/2))
@@ -722,7 +719,7 @@ def estimate_atm_tod(tod, cut=None, srate=400, fmax=10, fmin=0.05, niter=None, e
 	for it in range(niter):
 		# Redo gapfilling relative to the best model so far
 		if model is not None:
-			dtod = dcut.gapfill(dtod-model)+model
+			dtod = dcut.gapfill(dtod-model, dev=dev)+model
 		work = dtod.copy()
 		# 3. Factor out super-slow modes, which we may be unrepresentative.
 		model   = lowpass(work, fmin, srate=fmax, dev=dev)
@@ -777,260 +774,6 @@ def gapfill_extreme(tod, cut, tol=100, dstep=10, step=100, dev=None):
 	# done!
 	return tod
 
-#def pca1_filter(tod, dev=None):
-#	if dev is None: dev = device.get_device()
-#	V = pca1(tod)
-#	return V[:,None]*V.dot(tod)
-#
-#def mask_wiener(tod, ips, mask, mtol=0.01, cgtol=1e-8, maxiter=100, dev=None):
-#	if dev is None: dev = device.get_device()
-#	norm = np.max(ips)**0.5
-#	iS   = ips/norm**2
-#	d    = tod/norm
-#	iM   = mask*(norm/mtol)
-#	prec = 1/dev.np.max(iM)
-#	# Set up our CG solver. We model the data as
-#	# tod = s + n, where icov(s) = ips and icov(n) = N",
-#	# N" = 0 in masked region and big elsewhere.
-#	# Then (S"+N")ŝ = N"tod
-#	def zip(tod): return tod.reshape(-1)
-#	def unzip(x): return x.reshape(tod.shape)
-#	rhs = zip(iM*d)
-#	def A(x):
-#		x = unzip(x)
-#		res = dev.lib.irfft(iS*dev.lib.rfft(x), n=x.shape[-1])/x.shape[-1] + iM*x
-#		return zip(res)
-#	def precon(x): return x*prec
-#	solver = utils.CG(A, rhs, M=precon)
-#	while solver.i < maxiter and solver.err > cgtol:
-#		solver.step()
-#		print("CG %4d %15.7e" % (solver.i, solver.err))
-#	res  = unzip(solver.x)
-#	res *= norm
-#	return res
-
-# Could model data as d[d,f] = V[d,m]*e[m,f] + u[d,f],
-# where var(e) = E[m,f] and var(u) = U[d,f]. Want to
-# solve for e and u, masked. Rewrite as d = [V 1][e;u] = Px
-# P(x|d) = P(d|x) * P(x)
-# -2logP = (d-Px)'M"(d-Px) + x'X"x
-#        = (x-(P'M"P+X")"P'M"d)'(P'M"P+X")(x-...)
-# So (P'M"P+X")x = P'M"d
-
-#def robust_atm_cov(tod, down=200, nmed=10, high=5, dev=None):
-#	"""Estimate the atmospheric covariance using a real-space
-#	median of means approach. We effecitvely bandpass filter
-#	the tod by first downgrading until we reach the atmospheric
-#	regime around 1 Hz, and then do a diference samples high
-#	apart to highpass filter."""
-#	# TODO: Consider replacing median with a masking of cut values,
-#	# since the median takes up >90% of the runtime of the function
-#	from pixell import bench
-#	if dev is None: dev = device.get_device()
-#	dtod   = downgrade(tod, down)
-#	nper   = dtod.shape[1]//nmed
-#	blocks = dtod[:,:nmed*nper].reshape(-1,nmed,nper)
-#	if blocks.shape[2] > high:
-#		blocks = blocks[:,:,high:]-blocks[:,:,:-high]
-#	else:
-#		blocks-= dev.np.mean(blocks,-1)[:,:,None]
-#	# Calculate the covariance in each block. Shouldn't be worse
-#	# than about 10 MB or so
-#	cov    = dev.np.einsum("dbs,ebs->deb", blocks, blocks)
-#	# Median across blocks, to avoid outliers. This is the slow step.
-#	# Around 300 ms on gpu
-#	cov    = dev.np.median(cov,-1)
-#	return cov
-#
-#def top_eigs(cov, eig_lim=1e-3, dev=None):
-#	# This is surprisingly slow, but the matrix is
-#	# quite large
-#	if dev is None: dev = device.get_device()
-#	E, V = dev.np.linalg.eigh(cov)
-#	good = np.where(E>np.max(E)*eig_lim)[0]
-#	E, V = E[good], V[:,good]
-#	return E, V
-#
-#def gapfill_eigvecs(tod, pcut, V, E, prior=1e-6, sub_lim=0.25, dev=None):
-#	"""Gapfill cut regions of tod by modelling the tod-signal
-#	as detector-correlated with covmat VEV' per sample, with
-#	samples uncorrelated. The uncut detectors are used to predict
-#	the cut samples. The solution is biased towards zero with
-#	strength prior/E, which mainly matters when so many detectors
-#	are cut that the per-sample system becomes degenerate.
-#
-#	pcut is an instance of PcutFull.
-#
-#	Uses the buffer "pointing"
-#	"""
-#	if dev is None: dev = device.get_device()
-#	# Find which samples we need to concern ourselves with
-#	mask = dev.pools["ft"].ones(tod.shape, tod.dtype)
-#	pcut.clear(tod)
-#	pcut.clear(mask)
-#	with dev.pools["pointing"].as_allocator():
-#		ngood = dev.np.sum(mask,0)
-#		sel   = dev.np.where(ngood<tod.shape[0])[0]
-#		do_sub = len(sel) < tod.shape[1]*sub_lim
-#		if do_sub:
-#			# Extract the relevant parts. Hopefully very few samples
-#			wtod, wmask = tod[:,sel], mask[:,sel]
-#		else:
-#			wtod, wmask = tod, mask
-#		# Build our equation system
-#		rhs  = wtod.T.dot(V)
-#		# Sadly, this is split into pairwise operations internally
-#		# by cupy.einsum, which results in a temporary of size ndet*nmode*nsamp
-#		# being allocated. That defeats the whole point of calling einsum
-#		# in the first place!
-#		div  = dev.np.einsum("da,ds,db->sab", V, wmask, V)
-#		del wtod, wmask
-#		# add prior
-#		Q    = dev.np.max(E)/E*prior
-#		for i, q in enumerate(Q):
-#			div[:,i,i] += q
-#		# now solve per element. Sadly solve doesn't have an output
-#		# argument, so this will allocate
-#		amps = dev.np.linalg.solve(div,rhs[:,:,None])[:,:,0] # [nsamp,nmode]
-#		del rhs,div
-#		# Build our model
-#		model = dev.np.einsum("sa,da->ds", amps, V)
-#		if do_sub:
-#			# Copy over needed parts to tod
-#			mask[:,sel] = model
-#		else:
-#			mask = model
-#		vals = dev.np.zeros(pcut.nsamp, tod.dtype)
-#	pcut.backward(mask, vals)
-#	pcut.forward(tod, vals)
-#
-#def gapfill_eigvecs_iterative(tod, pcut, V, niter=4, dev=None):
-#	# This function would be cleaner and faster if we had pgood instead of pcut
-#	if dev is None: dev = device.get_device()
-#	work = dev.pools["ft"].empty(tod.shape, tod.dtype)
-#	for it in range(niter):
-#		amps = V.T.dot(tod)
-#		dev.np.dot(V, amps, out=work)
-#		# extract values in cut region from work, and insert into tod
-#		vals = pcut.backward(work)
-#		pcut.forward(tod, vals)
-#
-## This was supposed to be a faster and simpler version of the ACT
-## atm gapfiller, but it's not working well at all here. It leaves
-## sharp edges and in general isn't a good guess.
-##
-## What could be going wrong?
-## 1. Our plain gapfilling is different here. In ACT we did linear
-##    interpolation, while sogma does dejumping. Maybe doing dejumping
-##    only for the actual jumps would be better, and having linear
-##    interpolation for the rest.
-## 2. ACT built the cov from the full frequency range, diluting the
-##    atm with some white noise. What we're doing here should be better.
-## 3. We have more detectors. That shouldn't be a problem, but
-##    in my tests, restricting to just 500 dets results in much nicer
-##    gapfilling.
-#def gapfill_atm(tod, cuts, eig_lim=1e-3, niter=4, dev=None):
-#	from . import pmat
-#
-#	tod0 = tod.copy()
-#
-#	pcut = pmat.PmatCutFull(cuts, dev=dev)
-#	cov  = robust_atm_cov(tod, dev=dev)
-#	E, V = top_eigs(cov, eig_lim=eig_lim, dev=dev)
-#	#gapfill_eigvecs(tod, pcut, V, E, dev=dev)
-#	gapfill_eigvecs_iterative(tod, pcut, V, niter=niter, dev=dev)
-#
-#	model = downgrade(tod,  10)
-#	tod   = downgrade(tod0, 10)
-#	pcut = pmat.PmatCutFull(cuts, dev=dev)
-#	mask   = dev.np.ones_like(tod0)
-#	pcut.clear(mask)
-#	mask  = downgrade(mask, 10)
-#
-#	bunch.write("test.hdf", bunch.Bunch(
-#		tod=dev.get(tod), model=dev.get(model), cov=dev.get(cov), E=dev.get(E), V=dev.get(V),
-#		mask=dev.get(mask),
-#		cuts=bunch.Bunch(starts=cuts.starts//10, dets=cuts.dets, lens=(cuts.lens+9)//10)))
-#	#1/0
-#
-## assume that both iN and N destroy bufs tod and ft
-## Argh, lots of trouble with this function too.
-## 1. N and iN are not good inverses of each other.
-##    Due to windowing? Or a bug?
-## 2. I'm getting overflow very quickly, even with very mild q.
-##    Both cg and jacobi
-## 3. This really shouldn't be hard to get to work, but should maybe
-##    try another idea first: First do a gap-safe bandpass filter to
-##    isolate the coarse atmosphere. Subtract this as a first approximation.
-##    Then low-pass filter result to get the rest of the atmosphere.
-##    Build covmat of this, then use it to eigen-gapfill.
-##    Then add back in the coarse atmosphere. I think this should be a pretty
-##    good procedure, and if it's all done downsampled then it would be fast
-##    and low-memory. The final model would then be interpolated to the original
-##    resolution. Doing it this way also means we don't need a separate smoothing
-##    step.
-#def gapfill_nmat(tod, cuts, iN, N, q=1, solver="jacobi", niter=10, strict=False, dev=None):
-#	# Solve for the maximum-likelihood values in the cut region,
-#	# given the rest of the data. This is just a wiener filter
-#	#  (N"+M")x = M"d, M" = inf in unmasked, 0 in masked
-#	# Can't actually make it inf, of course. Instead set it to
-#	# q*max(N"). Can then solve with CG, where prec = N. Or use
-#	# simple jacobi iteration
-#	from . import pmat
-#	if dev is None: dev = device.get_device()
-#	if strict: backup = tod.copy()
-#	pcut = pmat.PmatCutFull(cuts, dev=dev)
-#	ref  = dev.np.mean(iN.ivar)
-#	print("solver", solver)
-#	print("A", ref)
-#	def iM(x):
-#		x *= ref*q
-#		pcut.clear(x)
-#		return x
-#	# This function needs a lot of memory for tod-sized buffers, and
-#	# there aren't many free. We'll worry about that later, but may need
-#	# to this downsampled in the end
-#	rhs  = iM(tod.copy())
-#	print("B", dev.np.std(rhs))
-#	def A(x):
-#		tmp = iM(x.copy())
-#		iN.apply(x)
-#		x += tmp
-#		return x
-#	def precon(x):
-#		return N.apply(x)
-#	if solver == "jacobi":
-#		# x    = precon(rhs)
-#		# rhs -= A(x)
-#		# x   += precon(rhs) ...
-#		# Bleh, this buffer juggling is tedious!
-#		x = precon(rhs.copy())
-#		print("C", dev.np.std(x))
-#		for it in range(1,niter):
-#			rhs -= A(x.copy())
-#			print("D", dev.np.std(rhs))
-#			x += precon(rhs.copy())
-#			print("E", dev.np.std(x))
-#	elif solver == "cg":
-#		def zip(tod): return tod.reshape(-1)
-#		def unzip(x): return x.reshape(tod.shape)
-#		def fA(x): return zip(A(unzip(x)))
-#		def myprec(x): return x/ref
-#		cg = utils.CG(A=fA, b=zip(rhs), M=myprec, dot=dev.np.dot)
-#		while cg.i < niter:
-#			print("moo %4d %15.7e" % (cg.i, cg.err))
-#			cg.step()
-#		x = unzip(cg.x)
-#	else: raise ValueError(solver)
-#	# copy target part out
-#	if strict:
-#		tod[:] = backup
-#		vals = pcut.backward(x)
-#		pcut.forward(tod, vals)
-#	else:
-#		tod[:] = x
-#	return tod
-
 def robust_mean(arr, axis=-1, quantile=0.1):
 	ap  = device.anypy(arr)
 	axis= axis%arr.ndim
@@ -1042,3 +785,552 @@ def robust_mean(arr, axis=-1, quantile=0.1):
 	ngood = arr.shape[axis]
 	err = std/ngood**0.5
 	return mean, err, ngood
+
+def read_detnames(fname):
+	"""Read a file with detector names into a numpy array with string dtype,
+	compatible with the dets or detids arguments of load and load_multi."""
+	# Have to silence a warning because dtype=str is implemented with a first
+	# read of up to 5000 lines, from which the field width is inferred. The
+	# problem si that if the files start with a comment, then that line is
+	# skipped (as it should be), but numpy insists on warning about that
+	with utils.nowarn():
+		return np.loadtxt(fname, dtype=str, usecols=0, ndmin=1)
+
+class LinResamp:
+	"""Helper for resampling arrays using linear interpolation
+	in a way that's compatible with fourier-resampling. Useful for
+	e.g. ctime or boresight (though az must be unwound first)"""
+	def __init__(self, nin, nout):
+		self.nin, self.nout = nin, nout
+		x  = np.arange(nout)*nin/nout
+		self.x1 = x.astype(int)
+		self.r2 = x-self.x1
+		self.x2 = np.minimum(self.x1+1, nin-1)
+		self.r1 = 1-self.r2
+	def __call__(self, arr, axis=-1):
+		arr = np.asarray(arr)
+		axis= axis % arr.ndim
+		pre = (slice(None),)*axis
+		return arr[pre+(self.x1,)]*self.r1 + arr[pre+(self.x2,)]*self.r2
+
+def find_det_tuples(obs, nmin=0, transpose=False):
+	"""Return a list of the 1-tuples, 2-tuples, ...,
+	where the 1-tuples are unpaired detectors, 2-tuples
+	are paired detectors and the rest are tripled,
+	etc. detectors (not present in SO). The entry for
+	the N-tuples has shape [:,N] if transpose is False
+	and [N,:] if transpose is True, and contains integer
+	indices."""
+	labels  = utils.label_multi([obs.detpix, obs.bands])
+	# Slow implementation
+	groups  = utils.find_equal_groups(labels)
+	tupless = [[] for i in range(nmin)]
+	for gi, group in enumerate(groups):
+		n = len(group)
+		while n > len(tupless):
+			tupless.append([])
+		tupless[n-1].append(group)
+	for i in range(len(tupless)):
+		tupless[i] = np.array(tupless[i],int)
+		if transpose: tupless[i] = tupless[i].T
+	return tupless
+
+def pair_rotate(iptod, optod, normalize=True):
+	"""Given iptod[2,npair,nsamp], construct optod[2,npair,nsamp]
+	such that optod[0] = iptod[0]+iptod[1] and optod[1] = iptod[0]-iptod[1].
+	If normalize is True, then this function is its own inverse.
+	Otherwise, the round trip applies a factor of 2.
+	This function does not allocate."""
+	optod[0]  = iptod[0]
+	optod[0] += iptod[1]
+	optod[1]  = iptod[0]
+	optod[1] -= iptod[1]
+	if normalize: optod /= 2**0.5
+	return optod
+
+def estimate_leakage_odr(x, y, down=10, bsize=700):
+	"""Assuming x = signal+noise1, y = signal*a + noise2, estimate
+	a. The estimate is done along the last axis, so that a.shape = x.shape[:-1].
+	x and y must be on the cpu.
+
+	The estimate is done by downsampling the data by a factor down (effectively
+	acting as a low-pass filter), splitting it into nblock blocks, fitting
+	y = a*x+b for each block, and then taking the median of the blocks. The
+	median is less optimal than the mean, but is robust to bright signals and
+	glitches. Including the offset b in the model acts as a very mild high-pass
+	filter.
+
+	Returns fit[{a,b},...], where ... is x.shape[:-1].
+
+	ODR is relatively slow. For a typical demodulated timestream of 4k detectors
+	and 15k samples, this function should take around 8 s.
+	"""
+	import odrpack
+	bsize = bsize // down
+	xdown = downgrade(x, down)
+	ydown = downgrade(y, down)
+	nblock= xdown.shape[-1]//bsize
+	bx    = xdown[...,:bsize*nblock].reshape(xdown.shape[:-1]+(nblock,bsize))
+	by    = ydown[...,:bsize*nblock].reshape(ydown.shape[:-1]+(nblock,bsize))
+	def model(x, beta): return beta[0]*x+beta[1]
+	fit  = np.zeros(bx.shape[:-1]+(2,), x.dtype)
+	dfit = fit*0
+	for I in utils.nditer(bx.shape[:-1]):
+		sol       = odrpack.odr_fit(model, bx[I], by[I], beta0=[0.01,0])
+		fit [I,:] = sol.beta
+		dfit[I,:] = sol.sd_beta
+	fit   = np.moveaxis(np.median(fit, -2),-1,0) # now have [{a,b},...]
+	dfit  = np.moveaxis(np.median(dfit,-2),-1,0) # now have [{a,b},...]
+	dfit /= nblock**0.5
+	return fit, dfit
+
+def estimate_leakage_gibbs(x, y, nsamp=30, nburn=5, bsize=700, down=10, nmode=1):
+	"""Assuming x = signal+xnoise, y = signal*a + ynoise, estimate
+	a. The estimate is done along the last axis, so that a.shape = x.shape[:-1].
+	x and y must be on the cpu.
+
+	The estimate is done by downsampling the data by a factor down (effectively
+	acting as a low-pass filter), splitting it into blocks of size bsize, fitting
+	y = a*x+b+c*slope+... for each block, and then taking the median of the blocks. The
+	median is less optimal than the mean, but is robust to bright signals and
+	glitches. The parameter nmode controls how many extra degrees of freedom are
+	included. With nmode = 1, you get the per-block offset b. Higher values add
+	a slope and then higher polynomials. These effectively act as a high-pass filter
+	that becomes stricter the more modes are included.
+
+	Returns fit, dfit, where each has shape [{leak,off,...},...] where ... is
+	x.shape[:-1]. fit is the posterior mean, while dfit is its uncertainty.
+
+	fit[0], dfit[0] correspond to the actual leakage estimate. The other
+	values, fit[1:], dfit[1:] are the nmode polynomial nuisance parameters.
+	"""
+	bsize   = bsize // down
+	bx      = blockify(downgrade(x, down), bsize)
+	by      = blockify(downgrade(y, down), bsize)
+	sampler = LeakSampler(bx, by, nmode=nmode)
+	leak    = np.zeros((nsamp,sampler.na)+sampler.x.shape[:-1], sampler.x.dtype)
+	# First get rid of the burning
+	for i in range(nburn):
+		sampler.draw()
+	# Then draw our samples
+	for i in range(nsamp):
+		sampler.draw()
+		leak[i] = np.moveaxis(sampler.a,-1,0)
+	leak  = np.median(leak, -1)
+	dleak = np.std (leak,0)
+	mleak = np.mean(leak,0)
+	return mleak, dleak
+
+class LeakSampler:
+	def __init__(self, x, y, nmode=1, ivx0=None, ivy0=None, a0=None):
+		self.x     = np.asarray(x)
+		self.y     = np.asarray(y)
+		self.pre   = self.x.shape[:-1]
+		self.nsamp = self.x.shape[-1]
+		self.na    = 1+nmode
+		# y [pre,nsamp]
+		# a [pre,na]
+		# Q [pre,nsamp,na]
+		self.B = utils.build_legendre(np.linspace(-1,1,self.nsamp,dtype=x.dtype), nmode).T
+		self.Q = np.zeros(self.pre+(self.nsamp,self.na))
+		self.Q[...,1:] = self.B
+		if a0   is None: a0   = np.zeros(self.y.shape[:-1]+self.Q.shape[-1:])
+		if ivx0 is None: ivx0 = 1/np.var(self.x,-1)
+		if ivy0 is None: ivy0 = 1/np.var(self.y,-1)
+		self.a   = a0
+		self.ivx = ivx0 # [pre]
+		self.ivy = ivy0 # [pre]
+		self.set_s(x*0.1)
+	def set_s(self, s):
+		self.s = s
+		self.Q[...,0] = s
+	def model_y(self, s=None, a=None):
+		if s is None: s = self.s
+		if a is None: a = self.a
+		return np.einsum("...sa,...a->...s", self.Q, a)
+	def draw_v(self):
+		nx = self.x - self.s
+		ny = self.y - self.model_y()
+		self.ivx = 1/sample_var(nx)
+		self.ivy = 1/sample_var(ny)
+	def draw_a(self):
+		# (Q'N"Q)"Q'N"y. But since N" = ivy = const per pre, it factorizes out
+		rhs = np.einsum("...sa,...s->...a",self.Q,self.y)
+		div = np.einsum("...sa,...sb->...ab", self.Q, self.Q)
+		A   = np.linalg.inv(div)
+		hA  = np.linalg.cholesky(A)
+		a0  = np.einsum("...ab,...b->...a", A, rhs)
+		a   = a0 + np.einsum("...ab,...b->...a", hA, np.random.randn(*a0.shape).astype(a0.dtype, copy=False))
+		self.a = a
+	def draw_s(self):
+		vs  = (self.ivx + self.ivy*self.a[...,0]**2)**-1 # [pre]
+		# ry = y - non-s-dependent parts of the model. So basically deoffset y
+		ry  = self.y - np.einsum("...sa,...a->...s", self.Q[...,1:], self.a[...,1:]) # [pre,nsamp]
+		s0  = (self.x*self.ivx[...,None] + self.a[...,0,None]*ry*self.ivy[...,None])*vs[...,None]
+		self.set_s(s0 + vs[...,None]**0.5*np.random.randn(*s0.shape).astype(s0.dtype, copy=False))
+	def calc_chisq(self):
+		chisq  = np.sum((self.x-self.s)**2*self.ivx[...,None])
+		ry     = self.y - np.einsum("...sa,...a->...s", self.Q[...,1:], self.a[...,1:]) # [pre,nsamp]
+		chisq += np.sum(ry**2*self.ivy[...,None])
+		chisq /= self.y.size + self.x.size
+		return chisq
+	def draw(self):
+		self.draw_v()
+		self.draw_a()
+		self.draw_s()
+
+def sample_var(samps):
+	from scipy import stats
+	vemp = np.var(samps,-1)
+	nsamp= samps.shape[-1]
+	return stats.invgamma(a=nsamp/2, scale=nsamp*vemp/2).rvs()
+
+def merge_metadbs(ifnames, ofname, verbose=False):
+	"""Warning: This function doesn't work correctly with databases that
+	use detector-independent selectors in .map, such as relcal which only
+	uses time-ranges. In that case, the lookup code won't know which of
+	the resulting overlapping time-ranges to use. Fixing this would require
+	changing the map logic and the sofast read-in code"""
+	from pixell import sqlite
+	# Prepare to write a new file db from scratch
+	utils.mkdir(os.path.dirname(ofname))
+	utils.rm(ofname)
+	npfile = 0
+	with sqlite.open(ofname, mode="rwc") as ofile:
+		for fi, ifname in enumerate(ifnames):
+			if verbose: print(ifname)
+			idir = os.path.dirname(ifname)
+			with sqlite.open(ifname) as ifile:
+				with ofile.attach(ifile):
+					# Copy over table definitions from first
+					if fi == 0:
+						for name, sql in ofile.execute("select name, sql from other.sqlite_master where type = 'table' and name != 'sqlite_sequence'"):
+							if name == "map":
+								# Hack: remove unique requirement, as it is overly restrictive
+								sql = re.subn(r",UNIQUE\(.*?\)", "", sql)[0]
+							_ex(ofile, sql, verbose)
+						# Copy over the input scheme one, which should not append
+						_app(ofile, "input_scheme", verbose)
+					# Done with special treatment of first input.
+					# Now append data from all the other tables
+					# First the map. Here we just need to add to the file_id.
+					# I thought I could avoid mentioning the columns by name here,
+					# but that's not compatible with singling out an individual column
+					cols = ['[%s]' % col for col in ifile.columns("map") if col != "id"]
+					_ex(ofile, "insert into main.map (%s) select %s from other.map" % (
+						", ".join(cols),
+						", ".join([("%s+%d"%(col,npfile) if col == "[file_id]" else col) for col in cols])), verbose)
+					# Then the 'files' table, which needs to be translated to
+					# absolute paths
+					for i, (id, pfile) in enumerate(ofile.execute("select id, name from other.files")):
+						_ex(ofile, "insert into main.files (name) values ('%s')" % os.path.join(idir, pfile), verbose and i == 0)
+						if verbose and i == 1: print("...")
+						npfile += 1
+					_ex(ofile, "commit", verbose)
+
+def merge_obsdbs(ifnames, ofname, verbose=False):
+	from pixell import sqlite
+	# Prepare to write a new file db from scratch
+	utils.mkdir(os.path.dirname(ofname))
+	utils.rm(ofname)
+	with sqlite.open(ofname, mode="rwc") as ofile:
+		for fi, ifname in enumerate(ifnames):
+			if verbose: print(ifname)
+			idir = os.path.dirname(ifname)
+			with sqlite.open(ifname) as ifile:
+				with ofile.attach(ifile):
+					# Copy over table definitions from first
+					if fi == 0:
+						for name, sql in ofile.execute("select name, sql from other.sqlite_master where type = 'table' and name != 'sqlite_sequence'"):
+							_ex(ofile, sql, verbose)
+					_app(ofile, "obs", verbose)
+					_app(ofile, "tags", verbose)
+					_ex(ofile, "commit", verbose)
+
+def merge_obsfiledbs(ifnames, ofname, verbose=False):
+	from pixell import sqlite
+	# Prepare to write a new file db from scratch
+	utils.mkdir(os.path.dirname(ofname))
+	utils.rm(ofname)
+	with sqlite.open(ofname, mode="rwc") as ofile:
+		for fi, ifname in enumerate(ifnames):
+			if verbose: print(ifname)
+			idir = os.path.dirname(ifname)
+			with sqlite.open(ifname) as ifile:
+				with ofile.attach(ifile):
+					# Copy over table definitions from first
+					if fi == 0:
+						for name, sql in ofile.execute("select name, sql from other.sqlite_master where type = 'table' and name != 'sqlite_sequence'"):
+							_ex(ofile, sql, verbose)
+						# Copy over meta, which should not append
+						_app(ofile, "meta", verbose)
+					# Done with special treatment of first input.
+					# Now append data from all the other tables
+					_app(ofile, "detsets", verbose)
+					# Then the 'files' table, which needs to be translated to
+					# absolute paths
+					for i, (name, detset, obs_id, sample_start, sample_stop) in enumerate(ofile.execute("select name, detset, obs_id, sample_start, sample_stop from other.files")):
+						_ex(ofile, "insert into main.files (name, detset, obs_id, sample_start, sample_stop) values ('%s', '%s', '%s', %s, %s)" % (
+							os.path.join(idir, name), detset, obs_id, sample_start, sample_stop), verbose and i == 0)
+						if verbose and i == 1: print("...")
+					_ex(ofile, "commit", verbose)
+
+def _ex(s, cmd, verbose):
+	if verbose: print(cmd)
+	s.execute(cmd)
+
+def _app(s, table, verbose):
+	cols = ",".join(s.columns(table))
+	sql  = "insert into main.%s (%s) select %s from other.%s" % (table, cols, cols, table)
+	_ex(s, sql, verbose)
+
+def parse_pickup(desc):
+	parser = utils.CommaArgparse()
+	parser.add_argument("mode", choices=["none", "az", "phase"])
+	parser.add_argument("-r", "--res", type=float, default=15)
+	return parser.parse_args(desc)
+
+# This and other SOPATH stuff (like in soeph) should go into a new module, and hook into the site config
+config.default("geometry_path", "$SOPATH/sore/amaurea/geometry/current", "Path to directory with standard geometries")
+def find_geometry(name):
+	if name.endswith(".fits"): return name
+	else: return os.path.join(os.path.expandvars(config.get("geometry_path")), name + ".fits")
+
+# Detector grouping
+#
+# Actually, a pair hierarchy isn't quite the right abstraction here.
+# What I really want is a set of passes of pair-rotations. This has
+# a hierarchy as a subset, but allows for the diff-detectors to
+# be further diffed if necessary, instaead of only sum-detectors
+# being diffed.
+#
+# Also in the hierarchy, the indices in lvl X are relative to
+# the number of pairs in hierarchy lvl X-1. In the passes approach,
+# all indices are indices into the raw list of detectors. This makes
+# in-place operation much easier. That approach also means we don't have
+# to carry around "pairs" with only a single duplicated member.
+#
+# The passes approach would be represented as
+#  [npass][npair,2]
+# For each pair the rotation will take (d1,d2) → (diff,sum)
+#
+# Hierarchies can still be useful as a way to build passes though
+
+def build_pair_passes(poss, detids=None, mode="auto"):
+	if mode == "auto":
+		if detids is not None and re.match(r"[^_]+_...._.r\d\dc\d\d[ABD]", detids[0]):
+			mode = "sohex"
+		else:
+			mode = "pos"
+	if mode == "pos":
+		return build_pair_passes_pos(poss)
+	elif mode == "sohex":
+		return build_pair_passes_sohex(poss, detids=detids)
+	else:
+		raise ValueError("Unknown pair pass mode '%'" % str(mode))
+
+def build_pair_passes_sohex(poss, detids, tol=1.5, band_pair_diff=True):
+	hierarchy = build_pair_hierarchy_sohex(poss, detids, tol=tol)
+	# We don't prune empty because we want to be able to tell if
+	# the band-diff level is present
+	passes = hierarchy2passes(hierarchy, prune_empty=False)
+	if band_pair_diff and len(passes[1]) > 0:
+		# We want to both difference AB-pairs and band-pairs.
+		# Lvl 1 gives us AB-diffs and sums, and lvl 2 is set up
+		# to continue with the sums only. Add diff-diffs too.
+		# Remember that the diffs are placed in index 0. We won't
+		# propagate these diff-diffs further up the hierarchy here, though
+		# it could be done. At lvl 2, we have pairs like [sum1,sum2].
+		# For each of sum1 and sum2 we want to find the corresponding diff.
+		# Find these by searching in the previous layer
+		sum_pairs  = passes[1]
+		pinds      = utils.find(passes[0][:,1], sum_pairs, default=-1)
+		# If there was no AB partner, then there will be no AB diff.
+		# We want diff-diffs here, so require both. Sum-diffs are possible,
+		# but would have to make sure we don't step on anybody's toes.
+		has_diffs  = np.all(pinds >= 0, 1)
+		diff_pairs = passes[0][pinds[has_diffs],0]
+		# And append these as operations to do in this pass
+		passes[1]  = np.concatenate([passes[1], diff_pairs], 0)
+	# Can now prune no-op layers
+	passes = [pass_ for pass_ in passes if len(pass_) > 0]
+	return passes
+
+def build_pair_passes_pos(poss, tol=1.5):
+	hierarchy = build_pair_hierarchy_pos(poss, tol=tol)
+	return hierarchy2passes(hierarchy)
+
+def print_pair_passes(passes, detids):
+	counts = np.zeros(len(detids),int)
+	for ipass, pairs in enumerate(passes):
+		print("Pass %d" % (ipass+1))
+		for i, (d1, d2) in enumerate(pairs):
+			counts[d1] += 1
+			counts[d2] += 1
+			print(" %4d %s:%02d %s:%02d" % (i+1, detids[d1], counts[d1], detids[d2], counts[d2]))
+
+def hierarchy2passes(hierarchy, prune_empty=True):
+	"""Translate from a pair-hierachy to pair passes. This involves
+	translating to absolute detector indices and dropping singletons."""
+	# Translate to absolute indices
+	inds   = np.arange(np.max(hierarchy[0])+1,dtype=int)
+	passes = []
+	for pairs in hierarchy:
+		proper= pairs[:,1] != pairs[:,0]
+		pass_ = inds[pairs[proper]]
+		inds  = inds[pairs[:,1]]
+		if len(pass_) > 0 or not prune_empty:
+			passes.append(pass_)
+	return passes
+
+def build_pair_hierarchy_sohex(poss, detids, tol=1.5):
+	# The levels are:
+	# 1. AB
+	# 2. band
+	# 3::2 rows
+	# 4::2 cols
+	d  = parse_detids(detids)
+	# We will build an binary address for each detector that encodes the
+	# hierarchy we want. The dark detectors don't fit into this, or the whole
+	# hierarchical noise model scheme, but to still sort of support them,
+	# they are remapped to a fake 4th hex
+	d  = remap_dark(d)
+	bind = find_band_index(d)
+	# Interleaved pixel address. row and col are 0:12 so fit in 4 bits, and the result
+	# will fit in 8 bits
+	rbits = np.unpackbits(d.row[:,None].astype(np.uint8), axis=1)
+	cbits = np.unpackbits(d.col[:,None].astype(np.uint8), axis=1)
+	ibits = np.concatenate([rbits[...,4:,None],cbits[...,4:,None]],-1).reshape(rbits.shape)
+	paddr = np.packbits(ibits).astype(int)
+	# The rest will just be a plain number
+	ihex  = (np.strings.encode(d.hex).view(np.uint8)-ord('A')).astype(int)
+	_, waddr = np.unique(d.wafer, return_inverse=True)
+	# Address each detector in binary
+	ind  = (d.AB != "A").astype(int) | (bind > 0) << 1 | paddr << 2 | ihex << 10 | waddr << 12
+	# Build the groups. The bottom-level groups share all bits but the least, and
+	# so on
+	hierarchy = []
+	for level in range(12):
+		isub = ind & 1
+		ind >>= 1
+		uvals, igroup = np.unique(ind, return_inverse=True)
+		pairs = np.full((len(uvals),2), -1, int)
+		pairs[igroup,isub] = np.arange(len(ind))
+		# Duplicate any pair with only one entry
+		for i in range(2):
+			missing = pairs[:,i] < 0
+			pairs[missing,i] = pairs[missing,1-i]
+		hierarchy.append(pairs)
+		# Average the positions
+		poss = np.mean(poss[pairs],1)
+		# Prepare for next loop
+		ind   = ind[pairs[:,0]]
+	# By this point we have a partial hierarchy, built up to the wafer level.
+	# The rest will be done using just the positions.
+	hierarchy += build_pair_hierarchy_pos(poss, tol=tol)
+	return hierarchy
+
+def remap_dark(detinfo):
+	detinfo = detinfo.copy()
+	dark  = np.strings.slice(detinfo.band, 0, 1) != "f"
+	idark = np.where(dark)[0]
+	if np.sum(dark) == 0: return detinfo
+	# Sort dark by wafer, row and col, then assign running numbers
+	order   = np.lexsort((detinfo.col[idark], detinfo.row[idark], detinfo.hex[idark], detinfo.wafer[idark]))
+	swaf    = detinfo.wafer[idark][order]
+	_, darkind = utils.label_runs(swaf, return_index=True)
+	darkind = utils.unmask(darkind, order)
+	# Use these to build row and AB. Should ideally spread out between row and col
+	# to average down faster, but doesn't really matter
+	new_row = darkind//2
+	new_AB  = np.strings.decode(((darkind&1).astype(np.uint8)+ord('A')).view("S1"))
+	# Also need a valid band to replace "DARK" with
+	lwafs, fwafer_light = np.unique(detinfo.wafer[~dark], return_index=True)
+	dwafs, iwafer_dark  = np.unique(detinfo.wafer[dark],  return_inverse=True)
+	dlmap = utils.find(lwafs, dwafs, default=0, sorted=True)
+	new_band = detinfo.band[~dark][fwafer_light[dlmap[iwafer_dark]]]
+	# Update detinfo
+	detinfo.hex[idark] = "D"
+	detinfo.row[idark] = new_row
+	detinfo.col[idark] = 0
+	detinfo.band[idark] = new_band
+	detinfo.AB[idark]  = new_AB
+	return detinfo
+
+# This implementation uses KDTree. An alternative would be to base it
+# on a gradually coarsening grid, using the grid not just to find neighbors,
+# but also to guide the shape of the regions. That would take some work
+# to implement though.
+def build_pair_hierarchy_pos(poss, tol=1.5):
+	"""Given poss[ndet,{xi,eta}] build a hierarchy of nearest neighbors
+	based pursely on the positions. Returns hierarchy, which is a list of
+	lists of pair-indices. A "pair" can consist of a dupilicated entry to allow for
+	missing entries. The first list gives indices of closest-pairs in poss.
+	The second list gives indices into the list of pairs from the previous
+	list, and so on.
+
+	This function isn't that good at making similar-sized groups within
+	each level of the hierarchy, nor of keeping them compact, but it does
+	an OK job. It's a bit slow though. Lower values of tol make it faster, at
+	the cost of poentially missing neighbors.
+	"""
+	# Trivial if we only have one pair. Normally recursion will terminate
+	# with the 2-condition. The 1-condition should only happen if we only
+	# had a single detector to begin with
+	if   len(poss) == 1: return [np.zeros((1,2),int)]
+	elif len(poss) == 2: return [np.arange(2)[None]]
+	from scipy.spatial import KDTree
+	# 1. Find close pairs. Not all points may be matched
+	tree = KDTree(poss)
+	pairs, dists = find_close_pairs(tree, tol=tol)
+	# 2. Disqualify ones that aren't close enough
+	rmin   = np.min(dists)
+	rtyp   = np.median(dists)
+	rlim   = rmin + tol*(rtyp-rmin)
+	good   = dists <= rlim
+	pairs  = pairs[good]
+	npair  = len(pairs)
+	# 3. Which are unmatched?
+	missing = utils.complement_inds(np.concatenate(pairs), len(poss))
+	nmiss   = len(missing)
+	# 4. Add pairs and missing to output pairs
+	opairs = np.zeros((npair+nmiss,2),int)
+	opairs[:npair] = pairs
+	opairs[npair:,0] = missing
+	opairs[npair:,1] = missing
+	# 5. Build new effective positions
+	pposs  = np.mean(poss[opairs,:],1)
+	# 6. Appent results from next passes
+	hierarchy = [opairs] + build_pair_hierarchy_pos(pposs, tol=tol)
+	return hierarchy
+
+def find_close_pairs(tree, tol=1.5):
+	# average point separation
+	poss    = tree.data
+	n       = len(poss)
+	box     = utils.minmax(poss, 0)
+	# rough area covered assuming circle. More robust than using
+	# bounding box area because bounding box can collapse
+	A       = np.pi*(np.sum((box[1]-box[0])**2)/4)
+	r0      = (A/len(poss))**0.5
+	pairs   = tree.query_pairs(r0*tol, output_type="ndarray")
+	# Avoid failing if we can't find any pairs
+	if len(pairs) < 2:
+		pairs = tree.query_pairs(r0*1e9, output_type="ndarray")
+	dists   = np.sum((poss[pairs[:,0],:] - poss[pairs[:,1],:])**2,1)
+	# Find the closest partner for each
+	besti   = np.full(n, -1,     int)
+	bestr   = np.full(n, np.inf, float)
+	for (i1,i2), dist in zip(pairs, dists):
+		if dist < bestr[i1]:
+			besti[i1] = i2
+			bestr[i1] = dist
+		if dist < bestr[i2]:
+			besti[i2] = i1
+			bestr[i2] = i1
+	# Choose lowest-indexed
+	myind   = np.arange(n)
+	islower = myind < besti
+	pairs   = np.concatenate([myind[islower,None],besti[islower,None]],1)
+	dists   = bestr[islower]
+	return pairs, dists

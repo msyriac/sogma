@@ -1,11 +1,92 @@
 import numpy as np, os, warnings
-import time
+import time, h5py
 from pixell import utils, bunch, enmap, colors, wcsutils, bench, config
-from . import nmat, pmat, tiling, gutils, device, socal
+from . import nmat, pmat, tiling, gutils, device, socal, errors
 from .logging import L
 
+# Prior handling
+# Our posterior is -2logL = (d-Pm)'N"(d-Pm) - 2logPrior
+# For a gaussian zero-prior on m, this is (d-Pm)'N"(d-Pm) + m'Qm
+# Completing the squares, we get:
+#  (m - (P'N"P+Q)"P'N"d)'(P'N"P+Q)(m - (P'N"P+Q)"P'N"d) + ...d...
+# So the maximum-posterior value is
+#  m̂ = (P'N"P+Q)"P'N"d = (A0+Q)" b
+# Hence, our prior just needs to add to likelihood-only version of the LHS A.
+#
+# This just covers zero-priors. What about more general priors (which I haven't had
+# use for yet)? In that case we have
+#  (d-Pm)'N"(d-Pm) + (m-mp)'Q(m-mp) =>
+#  (m - ...)(P'N"P+Q)(m - (P'N"P+Q)"(P'N"d + Q mp) + ...
+# Hence A = A0+Q, b = b0 + Q mp
+#
+# Some useful priors
+# 1. Planet mapmaking prior: Pixels outside a given radius forced to have zero signal.
+#    Q(m) = penalty*m**2, where penalty = (r>rlim)*ivar*prior_strength, where
+#    prior_strength should be high enough that it significantly constrains even the
+#    atmosphere, maybe 1e2-1e3. Too high values will cause slow convergence.
+#    Avoid slow convergence with preconditioner: M = 1/(ivar + ivar*(r>rlim)*prior_strength)
+#    This should let us use higher prior strengths.
+#    This approach isn't how I currently make planet maps, but it should be higher quality,
+#    at the cost of being slower
+# 2. Source sub-sampling prior: The ideal prior here would be to force the mean of the
+#    srcsamps in each pixel to be zero, letting the pixel degrees of freedom absorb that
+#    mean. Such a prior would consist of projecting those samples to a tod, then onto the sky,
+#    then squaring and penalizing, then projecting back into tod and onto those samples
+#    again. That's expensive.
+#    A simpler variant, which I think is what I used, is to make the source samples
+#    mildly perfer to be zero. This is what I've implemented before, but it turned out that
+#    a radial dependence was necessary to get a smooth transition in that case.
+
+# Observations:
+# * disk+srcsamp+sprior reaches a very good looking solution after 30 cg steps, but then
+#   gradually converges to something much noisier, and with an offset in the srcsamp
+#   region, which gets worse the stronger the prior is, even for a quite weak one
+# * disk+srcsamp is also good after 30 cg steps, but then individual pixels in the
+#   srcsamp region start diverging, which makes sense given the degeneracy
+# * srcsamp alone converges to a good looking solution, but with a filterable very
+#   large-scale gradient. Takes 300+ iterations though
+# * none converges to a version of srcsamp alone with typical model error bias
+# * If I reduce the width of the cuts to 10 samps, then I get a noisy ring,
+#   but things don't blow up. Also, the noisiness of the ring does not depend on
+#   the prior, and even a super-strong prior does not remove it, not even after
+#   5000 cg steps. This is hard to understand! Is the prior being applied to the
+#   right thing?
+#
+# FOUND THE BUG! SignalSrcSamp used PmatCutFull, but its insert_ranges overwrite instead
+# of accumulating, resulting in an asymmetrical equation system. Must provide a version
+# that does that instead.
+#
+# Current status: ivar*1e-2 results in good looking maps, but takes >500 CG steps
+# to converge. While uncoverged, the subsamp region has a checkerboard pattern of
+# high noise. With 1e-3 or lower, this extra noise stays. With 1e-1 or higher,
+# it quickly returns to the no-subsamp situation. Apodizing the edge does not help.
+
+
+# Alternative 1: Change the basis to eliminate degeneracy
+# Ultimately, the goal with these constraints is to break the degeneracy between
+# the extra degrees of freedom and the map. Instead of using a prior, one could
+# instead modify the degrees of freedom itself to simply not include the degneracy.
+# If N samples hit a pixel, then we need N-3 degrees of freedom, since each pixel
+# has 3 degrees of freedom. One would then modify the projection operator such that
+# only N-3 degrees of freedom are involved in the first place.
+#
+# The problem with doing this instead of using a prior is that most of the S/N
+# will end up going into the extra degrees of freedom, increasing the white noise
+# level greatly in the srcsub region.
+#
+# Alternative 2: Physically motivated fit, e.g. per-detector gain. But would
+# this capture all that's going on (e.g. sub-pixel stuff, glitches, etc)? Also,
+# this would be a non-linear fit.
+#
+# Alternative 3: Allocate extra degrees of freedom based on measured model error.
+# Would first do a quick run with no srcsub. Then generate d-Pm (probably high-
+# pass-filtered), and allocate extra degrees of freedom where this is high enough.
+# Then rerun. Would still need to be combined with prior or #1. Could work, but
+# annoying that it's multipass.
+
 class MLMapmaker:
-	def __init__(self, signals=[], dev=None, noise_model=None, dtype=np.float32, verbose=False):
+	def __init__(self, signals=[], dev=None, noise_model=None, filters=[], nprep=None,
+			outputs=[], dtype=np.float32, verbose=False):
 		"""Initialize a Maximum Likelihood Mapmaker.
 		Arguments:
 		* signals: List of Signal-objects representing the models that will be solved
@@ -16,32 +97,64 @@ class MLMapmaker:
 		  noise model for each observation. Can be overriden in add_obs.
 		* dtype: The data type to use for the time-ordered data. Only tested with float32
 		* verbose: Whether to print progress messages. Not implemented"""
+		# Check that the signal order is correct. Any clobbering signal *must* be last.
+		# Technically SignalCut clobbers, but not in the sense we care about here
+		for signal in signals[:-1]:
+			if signal.clobbers:
+				raise errors.SignalOrderError("Clobbering %s %s not last in list!" % (type(signal).__name__, signal.name))
 		self.signals  = signals
 		self.dev      = dev or device.get_device()
 		self.dtype    = dtype
 		self.verbose  = verbose
 		self.noise_model = noise_model or nmat.NmatDetvecs(dev=dev)
+		self.filters  = filters
+		self.nprep    = nprep or nmat.NprepNone(dev=dev)
+		self.set_outputs(outputs)
 		self.reset()
 	def reset(self):
 		"""Reset the mapmaker, as if it had just been constructed. Also
 		resets its signals, so it's ready to make new maps."""
-		self.data     = []
+		self.datas    = [] # internal metadata for each obs, in same order
+		self.datamap  = {} # map from id to data. Useful in accum in multipass
 		self.dof      = MultiZipper()
+		self.x        = None # last solution from solve(). Useful in multipass
 		self.ready    = False
 		for signal in self.signals:
 			signal.reset()
-	def add_obs(self, id, obs, deslope=True, noise_model=None):
+	def new(self):
+		signals = [signal.new() for signal in self.signals]
+		return MLMapmaker(signals=signals, dev=self.dev, noise_model=self.noise_model,
+			filters=self.filters, nprep=self.nprep, outputs=self.outputs, dtype=self.dtype, verbose=self.verbose)
+	def add_obs(self, id, obs, deslope=True, noise_model=None, signal_guess=None):
 		# Prepare our tod
 		t1 = self.dev.time()
 		ctime  = obs.ctime
 		srate  = (len(ctime)-1)/(ctime[-1]-ctime[0])
 		tod    = obs.tod.astype(self.dtype, copy=False)
 		t2 = self.dev.time()
-		if deslope:
-			utils.deslope(tod, w=5, inplace=True)
-		t3 = self.dev.time()
 		gtod = self.dev.pools["tod"].array(tod)
 		del tod
+		# If we have a signal guess, then temporarily subtract that when gapfilling
+		# and building the noise model. Safe to use the ft buffer here, though we'll have
+		# to rebuild it just after, since the noise model overwrites it. We also have
+		# to think about buffers used by the signals. SignalMap uses ibuf and obuf, but
+		# these don't get overwritten before the prepare() step
+		if signal_guess:
+			# If our previous pass didn't include this id, then that means we too will end up
+			# skipping it, so might as well do so right away. This isn't really an error, but it's
+			# convenient to raise an exception.
+			if not signal_guess.has(id): raise errors.RecoverableError("Skipped in previous pass")
+			model     = self.dev.pools["ft"].zeros(gtod.shape, gtod.dtype)
+			signal_guess.forward(model, id)
+			gtod -= model
+			obs.fill.gapfill(gtod, dev=self.dev)
+		if deslope:
+			# Deslope must happen here, since it's the noise that must be periodic, not the signal
+			gutils.deslope(gtod, w=5, npad=obs.npad, inplace=True)
+		t3 = self.dev.time()
+		# Apply any filter. There usually won't be one, since we do maximum-likelihood
+		# mapmaking most of the time, but this is used by the planet mapmaker
+		for f in self.filters: f.apply(gtod, srate=srate, obs=obs)
 		# Allow the user to override the noise model on a per-obs level
 		if noise_model is None: noise_model = self.noise_model
 		# Build the noise model from the obs unless a fully
@@ -50,26 +163,45 @@ class MLMapmaker:
 			iN = noise_model
 		else:
 			try:
-				iN = noise_model.build(gtod, srate=srate, obs=obs)
+				with self.nprep(gtod, obs=obs):
+					iN = noise_model.build(gtod, srate=srate, obs=obs)
 			except Exception as e:
+				# We failed to build a noise model. If we're on the first pass, we
+				# can just skip this tod. If we're on the second pass, then we need
+				# the degrees of freedom to be compatible with the previous pass, so
+				# we instead use a dummy noise model with tiny weight
 				msg = f"FAILED to build a noise model for observation='{id}' : '{e}'"
-				raise gutils.RecoverableError(msg)
+				if signal_guess is None:
+					raise errors.RecoverableError(msg)
+				else:
+					iN = nmat.NmatNull(dev=self.dev)
+					L.print(msg + ". Nulling", level=2, color=colors.red)
+		# Some signals may want the residual
+		if signal_guess:
+			for signal in self.signals:
+				signal.process_resid(id, obs, iN, gtod)
+		# Undo subtraction
+		if signal_guess:
+			model     = self.dev.pools["ft"].zeros(gtod.shape, gtod.dtype)
+			signal_guess.forward(model, id)
+			gtod += model
 		t4 = self.dev.time()
 		# And apply it to the tod
+		moo = self.dev.pools["pointing"].array(gtod)
 		gtod = iN.apply(gtod)
 		t5 = self.dev.time()
 		# This is our last chance to safely abort, so check that our data makes sense
 		if not self.dev.np.isfinite(self.dev.np.sum(gtod)):
-			raise gutils.RecoverableError(f"Invalid value in N\"tod")
+			raise errors.RecoverableError(f"Invalid value in N\"tod")
 		# Add the observation to each of our signals
 		for signal in self.signals:
 			signal.add_obs(id, obs, iN, gtod)
-		# TODO: update our stats/info here
 		t6 = self.dev.time()
-		L.print("Init sys trun %6.3f ds %6.3f Nb %6.3f N %6.3f add sigs %6.3f %s" % (t2-t1, t3-t2, t4-t3, t5-t4, t6-t5, id), level=2)
+		L.print("Init sys trun %6.3f ds %6.3f Nb %6.3f N %6.3f add sigs %6.3f %s %4d %6d" % (t2-t1, t3-t2, t4-t3, t5-t4, t6-t5, id, *gtod.shape), level=2)
 		# Save only what we need about this observation
-		self.data.append(bunch.Bunch(id=id, ndet=len(obs.dets), nsamp=len(ctime),
-			dets=obs.dets, iN=iN))
+		self.datas.append(bunch.Bunch(id=id, ndet=len(obs.dets), nsamp=len(ctime),
+			dets=obs.dets, detids=obs.detids, iN=iN))
+		self.datamap[id] = self.datas[-1]
 	def prepare(self):
 		if self.ready: return
 		t1 = self.dev.time()
@@ -79,33 +211,39 @@ class MLMapmaker:
 		t2 = self.dev.time()
 		L.print("Prep sys %6.3f" % (t2-t1), level=2)
 		self.ready = True
+	def accumulator(self): return Accumulator(self.signals, datas=self.datamap)
+	def evaluator(self, x=None):
+		if x is None: x = self.x
+		return Evaluator(self.signals, self.dof.unzip(x), datas=self.datamap)
 	def A(self, x):
 		t1 = self.dev.time()
-		iwork = [signal.to_work(m) for signal,m in zip(self.signals,self.dof.unzip(x))]
-		owork = [signal.owork()    for signal in self.signals]
+		evaluator   = self.evaluator(x)
+		accumulator = self.accumulator()
 		t2 = self.dev.time()
-		for di, data in enumerate(self.data):
-			# This is the main place that needs to change for the GPU implementation
+		for di, data in enumerate(self.datas):
 			ta1  = self.dev.time()
 			gtod = self.dev.pools["tod"].empty([data.ndet, data.nsamp], self.dtype)
 			ta2  = self.dev.time()
-			for si, signal in reversed(list(enumerate(self.signals))):
-				signal.precalc_setup(data.id)
-				signal.forward(data.id, gtod, iwork[si])
+			evaluator.forward(gtod, data)
 			ta3 = self.dev.time()
 			data.iN.apply(gtod)
 			ta4 = self.dev.time()
-			for si, signal in enumerate(self.signals):
-				signal.backward(data.id, gtod, owork[si])
-				signal.precalc_free(data.id)
+			accumulator.backward(gtod, data)
 			ta5 = self.dev.time()
 			self.dev.garbage_collect()
 			ta6 = self.dev.time()
 			L.print("A z %6.3f P %6.3f N %6.3f P' %6.3f gc %6.4f %s %4d %6d" % (ta2-ta1, ta3-ta2, ta4-ta3, ta5-ta4, ta6-ta5, data.id, *gtod.shape), level=2)
 		t3 = self.dev.time()
-		result = self.dof.zip([signal.from_work(w) for signal,w in zip(self.signals,owork)])
+		# Back from work-distribution to owner-distribution. Includes mpi reduction
+		vals = [signal.from_work(w) for signal,w in zip(self.signals, accumulator.work)]
 		t4 = self.dev.time()
-		L.print("A prep %6.3f PNP %6.3f finish %6.3f" % (t2-t1, t3-t2, t4-t3), level=2)
+		# Apply any left-hand-side prior here
+		for signal, ival, oval in zip(self.signals, evaluator.vals, vals):
+			signal.prior.A(ival, oval)
+		t5 = self.dev.time()
+		result = self.dof.zip(vals)
+		t6 = self.dev.time()
+		L.print("A prep %6.3f PNP %6.3f red %6.3f pri %6.3f zip %6.3f" % (t2-t1, t3-t2, t4-t3, t5-t4, t6-t5), level=2)
 		return result
 	def M(self, x):
 		t1 = self.dev.time()
@@ -114,21 +252,75 @@ class MLMapmaker:
 		t2 = self.dev.time()
 		L.print("M %6.3f" % (t2-t1), level=2)
 		return result
-	def solve(self, maxiter=500, maxerr=1e-6):
+	def solve(self, maxiter=500, maxerr=1e-6, x0=None):
 		self.prepare()
 		rhs    = self.dof.zip([signal.rhs for signal in self.signals])
-		solver = utils.CG(self.A, rhs, M=self.M, dot=self.dof.dot)
+		solver = utils.CG(self.A, rhs, M=self.M, dot=self.dof.dot, x0=x0)
 		#solver = utils.Minres(self.A, rhs, dot=self.dof.dot)
 		while solver.i < maxiter and solver.err > maxerr:
 			t1 = time.time()
 			solver.step()
-			x  = self.dof.unzip(solver.x)
 			t2 = time.time()
-			yield bunch.Bunch(i=solver.i, err=solver.err, x=x, t=t2-t1)
+			yield bunch.Bunch(i=solver.i, err=solver.err, x=solver.x, t=t2-t1)
+		self.x = solver.x
+	def set_outputs(self, outputs):
+		self.outputs= check_outputs(outputs, self.valid_outputs, self.__class__.__name__)
+	def write(self, prefix, x=None, vals=None, tag=None, suffix="", force=False):
+		if vals is None: vals = self.dof.unzip(x)
+		for signal, val in zip(self.signals, vals):
+			signal.write(prefix, val, tag=tag, suffix=suffix, force=force)
+	def write_misc(self, prefix):
+		# Forward to our signals
+		for signal in self.signals:
+			signal.write_misc(prefix)
+		# Then output our own stuff
+		if "nmat" in self.outputs:
+			for di, data in enumerate(self.datas):
+				fname = "%s%s_%s.hdf" % (prefix, "nmat", data.id.replace(":","_"))
+				data.iN.write(fname)
+				# Hack, add in detector ids
+				with h5py.File(fname, "r+") as hfile:
+					hfile["detids"] = np.char.encode(data.detids)
+	def Abash(self, inds=None, n=1000):
+		if inds is None: inds = np.arange(n)*self.dof.ndof//n
+		Asub = []
+		for i, ind in enumerate(inds):
+			x = np.zeros(self.dof.ndof, self.dtype)
+			x[ind] = 1
+			Asub.append(self.A(x)[inds])
+		Asub = np.array(Asub).T
+		return Asub
+	valid_outputs = ["nmat"]
+
+class Evaluator:
+	def __init__(self, signals, vals, datas=None):
+		self.signals = signals
+		self.vals    = vals
+		self.work    = [signal.to_work(val) for signal,val in zip(signals, vals)]
+		self.datas   = datas
+	def forward(self, tod, data, setup=True, free=False):
+		if isinstance(data, str): data = self.datas[data]
+		for si, signal in reversed(list(enumerate(self.signals))):
+			if setup: signal.precalc_setup(data.id)
+			signal.forward(data.id, tod, self.work[si])
+			if free: signal.precalc_free(data.id)
+	def has(self, id): return id in self.datas
+
+class Accumulator:
+	def __init__(self, signals, datas=None):
+		self.signals = signals
+		self.work    = [signal.owork() for signal in signals]
+	def backward(self, tod, data, setup=False, free=True):
+		if isinstance(data, str): data = self.datas[data]
+		for si, signal in enumerate(self.signals):
+			if setup: signal.precalc_setup(data.id)
+			signal.backward(data.id, tod, self.work[si])
+			if free: signal.precalc_free(data.id)
 
 class Signal:
 	"""This class represents a thing we want to solve for, e.g. the sky, ground, cut samples, etc."""
-	def __init__(self, name, ofmt, outputs, ext):
+	clobbers = False
+	def __init__(self, name, ofmt, outputs, ext, prior=None):
 		"""Initialize a Signal. It probably doesn't make sense to construct a generic signal
 		directly, though. Use one of the subclasses.
 		Arguments:
@@ -141,14 +333,27 @@ class Signal:
 		self.name   = name
 		self.ofmt   = ofmt
 		self.ext    = ext
+		self.prior  = prior or Prior()
 		self.dof    = None
 		self.ready  = False
 		self.set_outputs(outputs)
 	def reset(self):
 		self.dof   = None
 		self.ready = False
+	def new(self): return Signal(self.name, self.ofmt, self.outputs, self.ext, prior=self.prior.new())
+	def process_resid(self, id, obs, iN, resid):
+		"""Optional function called beofre add_obs if a residual from a signal estimate
+		is available (so later passes in multipass mapmaking). Only useful for signals
+		that want to do custom setup based on that residual, which will usually not be
+		the case."""
+		# This is its own function instead of resid being passed as an optional argument
+		# to add_obs because resid is (memory-)costly to keep around, and is already gone
+		# by the time we call add_obs.
+		pass
 	def add_obs(self, id, obs, iN, iNd): pass
-	def prepare(self): self.ready = True
+	def prepare(self):
+		self.ready = True
+		self.prior.prepare(self)
 	def forward (self, id, tod, x): pass
 	def backward(self, id, tod, x): pass
 	def precalc_setup(self, id): pass
@@ -160,36 +365,44 @@ class Signal:
 	def set_outputs(self, outputs):
 		self.outputs= check_outputs(outputs, self.valid_outputs, self.__class__.__name__)
 	def written(self, prefix): raise NotImplementedError
-	def write   (self, prefix, x, tag="dummy", suffix="", force=False): pass
+	def write   (self, prefix, x, tag=None, suffix="", force=False): pass
 	def write_misc(self, prefix): pass
 	valid_outputs = []
 
+config.default("xdown", 8, "Temporal and spatial downgrade-factor for crosslink map")
 class SignalMap(Signal):
 	"""Signal describing a sky map."""
+	# We do d = Pm instead of d += Pm, so any previous value of d is lost.
+	# Signals are evaluated in reverse order, so SignalMap 
+	clobbers = True
 	def __init__(self, shape, wcs, comm, dev=None, name="sky", ofmt="{name}",
-			outputs=["map","ivar"], precon="ivar", ext="fits", dtype=np.float32, ibuf=None, obuf=None,
-			sys=None, interpol=None, autocrop=False):
+			outputs=["map","ivar"], precon="ivar", ext="fits", dtype=np.float32, prior=None,
+			ibuf=None, obuf=None, sys=None, interpol=None, autocrop=False, ocomps=None, xdown=None):
 		"""Signal describing a sky map in the coordinate system given by "sys", which defaults
 		to equatorial coordinates."""
-		Signal.__init__(self, name, ofmt, outputs, ext)
+		Signal.__init__(self, name, ofmt, outputs, ext, prior=prior)
 		self.sys   = sys or "cel"
-		#if self.sys not in ["cel","equ","hor"]:
-		#	raise NotImplementedError("Coordinate system rotation not implemented yet")
 		self.dtype = dtype
 		self.interpol = interpol
 		self.data  = {}
-		self.comps = "TQU"
+		# The Stokes components we will *output*. This only affects the
+		# disk writes, not the solution or memory use
+		self.ocomps= (0,1,2) if ocomps is None else utils.astuple(ocomps)
+		# Number of Stokes components we solve for. Our low-level code
+		# only supports 3
 		self.ncomp = 3
 		self.comm  = comm
 		self.autocrop = autocrop
-		if precon not in ["ivar", "div"]:
-			raise ValueError("precon must be 'ivar' or 'div'")
+		if precon not in ["ivar", "diag", "div", "flat"]:
+			raise ValueError("precon must be 'ivar', 'diag', 'div' or 'flat', but got '%s'" % str(precon))
 		self.prec_mode = precon
 		self.dev   = dev or device.get_device()
 		# Set up our internal tiling
 		self.shape,  self.wcs = shape, wcs
 		self.fshape, self.fwcs, self.pixbox = tiling.infer_fullsky_geometry(shape, wcs)
 		if autocrop: self.pixbox = "auto"
+		# Temporal and spatial downgrade factor for optional xlink map
+		self.xdown = int(config.get("xdown", xdown))
 		# Buffers to use
 		self.ibuf = self.dev.pools[name+"_iwork"]
 		self.obuf = self.dev.pools[name+"_owork"]
@@ -206,6 +419,14 @@ class SignalMap(Signal):
 		self.ids      = []
 		self.tiledist = None
 		self.drhs  = self.dev.lib.DynamicMap(*self.fshape, self.dtype)
+		for name in ["rhs", "hits", "ivar", "tmap", "iprec", "dof"]:
+			if hasattr(self, name):
+				delattr(self, name)
+	def new(self): return SignalMap(self.shape, self.wcs, self.comm,
+			dev=self.dev, name=self.name, ofmt=self.ofmt, outputs=self.outputs,
+			precon=self.prec_mode, ext=self.ext, dtype=self.dtype, prior=self.prior.new(),
+			ibuf=self.ibuf, obuf=self.obuf, sys=self.sys, interpol=self.interpol,
+			autocrop=self.autocrop, ocomps=self.ocomps)
 	def add_obs(self, id, obs, iN, iNd, pmap=None, pcut=None):
 		"""Add and process an observation, building the pointing matrix
 		and our part of the RHS. "obs" should be an Observation axis manager,
@@ -219,14 +440,7 @@ class SignalMap(Signal):
 		# signal_cut to be safest, but only uses .clear which should be the same for all
 		# of them anyway
 		if pmap is None:
-			try:
-				pmap = pmat.PmatMap(self.fshape, self.fwcs, obs.ctime, obs.boresight, obs.point_offset, obs.polangle, sys=self.sys, response=obs.response, site=obs.site, dev=self.dev, dtype=iNd.dtype)
-			except RuntimeError:
-				# This happens if the pointing fit goes badly wrong, which
-				# can happen if the tod crosses the poles. Too late to cancel
-				# the tod at this point, so instead we will skip it just in this
-				# signal
-				pmap = pmat.PmatDummy()
+			pmap = pmat.PmatMap(self.fshape, self.fwcs, obs.ctime, obs.boresight, obs.point_offset, obs.polangle, sys=self.sys, response=obs.response, site=obs.site, dev=self.dev, dtype=iNd.dtype)
 			self.dev.garbage_collect()
 		if pcut is None:
 			# This doesn't have to match the exact cut type in SignalCut.
@@ -288,6 +502,35 @@ class SignalMap(Signal):
 				L.print("Init map %s [%d,:] %d %6.3f %s" % (name, ci, weight, t2-t1,id), level=2)
 			gldiv.append(omap)
 		return gldiv
+	def calc_xlink(self, step=1, down=1):
+		"""Calculate the crosslinking, optionally downgraded by a factor down and
+		downsampled in time by a factor step to speed up calculation and reduce disk
+		requirements."""
+		self.obuf.reset()
+		fshape, fwcs = enmap.downgrade_geometry(self.fshape, self.fwcs, down)
+		pixbox = self.pixbox
+		if not utils.streq(pixbox,"auto"): pixbox = utils.floor(pixbox/down)
+		# Dyamic map, since we don't have the LocalPixelization for this downgraded case
+		dxlink = self.dev.lib.DynamicMap(*fshape, self.dtype)
+		for i, id in enumerate(self.ids):
+			d    = self.data[id]
+			# Downsampled, downgraded pmap with all detectors having polang = 0
+			pmap = d.pmap.variant(step=step, down=down, Δpolang=-d.pmap.polang)
+			ndet, nsamp = len(pmap.polang), len(pmap.ctime)
+			t1  = time.time()
+			tod = self.dev.pools["tod"].full((ndet,nsamp), 1, d.tod_dtype)
+			# override windowing, since we're downsampled
+			d.iN.white(tod, nwin=0)
+			# FIXME: should have a pcut.clear here, but need a downsampled pcut in that case
+			#d.pcut.clear(tod)
+			pmap.backward(tod, dxlink)
+			t2  = time.time()
+			L.print("Init map %s %6.3f %s" % ("xlink", t2-t1, id), level=2)
+		# Finish the dynamic map
+		glxlink   = dxlink.finalize(); del dxlink
+		xtiledist = tiling.TileDistribution(fshape, fwcs,
+				glxlink.pixelization, self.comm, pixbox=pixbox, dev=self.dev)
+		return glxlink, xtiledist
 	def prepare(self):
 		"""Called when we're done adding everything. Sets up the map distribution,
 		degrees of freedom and preconditioner."""
@@ -306,14 +549,18 @@ class SignalMap(Signal):
 		with mybench.mark("misc"):
 			if "hits" in self.outputs:
 				glhits = self.calc_hits(weight=False)
-				self.dev.garbage_collect()
+			if "xlink" in self.outputs:
+				glxlink, self.xtiledist = self.calc_xlink(step=self.xdown, down=self.xdown)
+			self.dev.garbage_collect()
 		with mybench.mark("red"):
 			if "hits" in self.outputs:
 				self.hits  = self.tiledist.gwmap2dmap(glhits); del glhits
 				self.hits  = self.hits[:,0]
+			if "xlink" in self.outputs:
+				self.xlink = self.xtiledist.gwmap2dmap(glxlink); del glxlink
 		# Build ivar or div. This is a bit messy
 		with mybench.mark("iprec"):
-			if self.prec_mode == "ivar":
+			if self.prec_mode in ["ivar","flat"]:
 				gliprec = [self.calc_hits(weight=True, name=self.prec_mode)]
 			else:
 				gliprec = self.calc_div(weight=True, name=self.prec_mode)
@@ -323,11 +570,26 @@ class SignalMap(Signal):
 			if self.prec_mode == "ivar":
 				self.iprec = self.iprec[0][:,0]  # [ntile,ty,tx]
 				self.ivar  = self.iprec
+			elif self.prec_mode == "flat":
+				self.ivar  = self.iprec[0][:,0]
+				self.iprec = self.ivar.copy()
+				exposed    = self.iprec!=0
+				nexp       = np.sum(exposed)
+				if nexp > 0: self.iprec[:] = np.mean(self.iprec[exposed])
+				else:        self.iprec[:] = 1
+			elif self.prec_mode == "diag":
+				self.iprec = np.einsum("atayx->tayx", self.iprec) # [ntile,3,ty,tx]
+				self.ivar  = self.iprec[:,0]
 			else:
 				self.iprec = np.moveaxis(self.iprec,0,1) # [ntile,3,3,ty,tx]
 				self.ivar  = self.iprec[:,0,0] # still needed for the time-map
 		# Set up our degrees of freedom
 		self.dof   = ArrayZipper(self.rhs.shape, dtype=self.dtype, comm=self.comm)
+		# Set up our prior. A bit clumsy with 3 calls like this, but at least
+		# it's explicit about what it modifies
+		self.prior.prepare(self)
+		self.prior.iM(self.iprec)
+		self.prior.b(self.rhs)
 		with mybench.mark("prec"):
 			self.prec = gutils.safe_invert_prec(self.iprec)
 		with mybench.mark("misc"):
@@ -360,6 +622,7 @@ class SignalMap(Signal):
 	def precalc_free (self, id): self.data[id].pmap.precalc_free()
 	def precon(self, map):
 		return gutils.apply_prec(self.prec, map)
+		#return map * np.mean(self.prec[self.prec!=0])
 	def to_work(self, gmap): return self.tiledist.dmap2gwmap(gmap, buf=self.ibuf)
 	def from_work(self, glmap): return self.tiledist.gwmap2dmap(glmap)
 	def owork(self): return self.tiledist.gwmap(self.obuf, dtype=self.dtype)
@@ -370,13 +633,16 @@ class SignalMap(Signal):
 			oname = "%s%s_%s.%s" % (prefix, oname, tag, self.ext)
 			done  = done and os.path.exists(oname)
 		return done
-	def write(self, prefix, m, tag="map", suffix="", force=False, extra={}):
+	def write(self, prefix, m, tag=None, suffix="", force=False, extra={}, oslice=None, tiledist=None):
+		if tag is None: tag = "map"
 		if not force and tag not in self.outputs: return
+		if tiledist is None: tiledist = self.tiledist
 		oname = self.ofmt.format(name=self.name)
 		oname = "%s%s_%s%s.%s" % (prefix, oname, tag, suffix, self.ext)
-		omap  = self.tiledist.dmap2omap(m)
+		omap  = tiledist.dmap2omap(m)
 		if self.comm.rank == 0:
-			enmap.write_map(oname, omap, extra=extra)
+			if oslice is None: oslice = np.ix_(*(self.ocomps,)*(omap.ndim-2))
+			enmap.write_map(oname, omap[oslice], extra=extra)
 		return oname
 	def write_misc(self, prefix):
 		# Need the if test here despite write also testing, because
@@ -387,10 +653,11 @@ class SignalMap(Signal):
 			if self.prec_mode == "div": self.write(prefix, self.iprec,  tag="div")
 			else: warnings.warn("Cannot output div: Not calculated with precon '%s'" % str(self.prec_mode))
 		if "hits" in self.outputs: self.write(prefix, self.hits, tag="hits")
+		if "xlink"in self.outputs: self.write(prefix, self.xlink, tag="xlink", tiledist=self.xtiledist)
 		if "bin"  in self.outputs: self.write(prefix, self.precon(self.rhs), tag="bin")
 		if "time" in self.outputs:
 			self.write(prefix, self.tmap, tag="time", extra={"TREF":self.tref})
-	valid_outputs = ["map","ivar","hits","bin","rhs","div","time"]
+	valid_outputs = ["map","ivar","hits","bin","rhs","div","time","xlink"]
 
 # What do we need for multi-band mapmaking?
 # Just loop over SignalMaps, but override their TileDistribution
@@ -399,10 +666,13 @@ class SignalMap(Signal):
 class SignalMapMulti(Signal):
 	"""Signal describing a multiband sky map."""
 	def __init__(self, shape, wcs, bands, comm, dev=None, name="sky", ofmt="{name}", outputs=["map","ivar"],
-			ext="fits", dtype=np.float32, ibuf=None, obuf=None, sys=None, interpol=None, precon="ivar", autocrop=False):
+			ext="fits", prior=None, dtype=np.float32, ibuf=None, obuf=None, sys=None, interpol=None,
+			precon="ivar", autocrop=False, ocomps=None):
+		if prior is None: prior = Prior()
 		self.mapsigs = [
 			SignalMap(shape, wcs, comm, dev=dev, name=band + "_" + name, ofmt=ofmt, outputs=outputs,
-				ext=ext, dtype=dtype, ibuf=ibuf, obuf=obuf, sys=sys, interpol=interpol, precon=precon, autocrop=autocrop)
+				ext=ext, dtype=dtype, prior=prior.new(), ibuf=ibuf, obuf=obuf, sys=sys, interpol=interpol, precon=precon,
+				autocrop=autocrop, ocomps=ocomps)
 			for band in bands]
 		# Must happen after self.mapsigs has been created
 		Signal.__init__(self, name, ofmt, outputs, ext)
@@ -413,6 +683,12 @@ class SignalMapMulti(Signal):
 		self.ready = False
 	def reset(self):
 		for mapsig in self.mapsigs: mapsig.reset()
+	def new(self):
+		ref = self.mapsigs[0]
+		return SignalMapMulti(ref.shape, ref.wcs, self.bands, ref.comm, dev=ref.dev,
+			name=self.name, ofmt=self.ofmt, outputs=ref.outputs, ext=self.ext, dtype=ref.dtype,
+			prior=ref.prior.new(), ibuf=ref.ibuf, obuf=ref.obuf, sys=ref.sys,
+			interpol=ref.interpol, precon=ref.prec_mode, autocrop=ref.autocrop)
 	def add_obs(self, id, obs, iN, iNd):
 		# Find the det-ranges for each of our bands in obs
 		band_info = []
@@ -447,12 +723,10 @@ class SignalMapMulti(Signal):
 			mapsig.prepare()
 			self.dof.add(mapsig.dof)
 		self.rhs = [mapsig.rhs for mapsig in self.mapsigs]
-		## Harmonize the output pixelization, so all bands cover the same pixels.
-		## This makes plotting easier, but also means we can't have different
-		## resolution for the different band maps. But to allow that, we would need
-		## to pass in multiple geometries anyway, which we don't do. So this doesn't
-		## make us less general than we already area.
-		## This is a bit hacky, since it messes with the internals of TileDistribution.
+		# TODO: Harmonize output pixelization here? Mabye not. If we don't
+		# we leave open the possibility of having different resolutions per band
+		# in the future. Below is a first attempt that didn't work, and I didn't debug
+		# further. This is a bit hacky, since it messes with the internals of TileDistribution.
 		#pixboxes = np.array([mapsig.tiledist.pixbox for mapsig in self.mapsigs])
 		#pixbox   = np.array([np.min(pixboxes[:,0,:],0),np.max(pixboxes[:,1,:],0)])
 		#for mi, mapsig in enumerate(self.mapsigs):
@@ -497,11 +771,11 @@ class SignalMapMulti(Signal):
 			if not mapsig.written(prefix):
 				return False
 		return True
-	def write(self, prefix, m, tag="map", suffix="", force=False):
+	def write(self, prefix, m, tag=None, suffix="", force=False, oslice=None):
 		onames = []
 		for bi, band in enumerate(self.bands):
-			oname = self.mapsigs[bi].write(prefix, m[bi], tag=tag, suffix=suffix, force=force)
-			onames.append(oname)
+			oname = self.mapsigs[bi].write(prefix, m[bi], tag=tag, suffix=suffix, force=force, oslice=oslice)
+			if oname: onames.append(oname)
 		return ", ".join(onames)
 	def write_misc(self, prefix):
 		for mapsig in self.mapsigs:
@@ -509,51 +783,61 @@ class SignalMapMulti(Signal):
 	valid_outputs = SignalMap.valid_outputs
 
 class SignalCutFull(Signal):
-	def __init__(self, comm, dev=None, name="cut", ofmt="{name}_{rank:02}", dtype=np.float32,
-			outputs=[]):
+	def __init__(self, comm, dev=None, name="cut", ofmt="{name}_{rank:02}",
+			dtype=np.float32, prior=None, outputs=[]):
 		"""Signal for handling the ML solution for the values of the cut samples."""
-		Signal.__init__(self, name, ofmt, outputs, ext="hdf")
+		Signal.__init__(self, name, ofmt, outputs, ext="hdf", prior=prior)
 		self.comm  = comm
 		self.dev   = dev or device.get_device()
 		self.dtype = dtype
 		self.off   = 0
 		self.rhs   = []
-		self.idiv  = []
+		self.div   = []
 		self.data  = {}
 	def reset(self):
 		Signal.reset(self)
 		self.off   = 0
 		self.rhs   = []
-		self.idiv  = []
+		self.div   = []
 		self.data  = {}
-	def add_obs(self, id, obs, iN, iNd):
+	def new(self):
+		return SignalCutFull(self.comm, dev=self.dev, name=self.name, ofmt=self.ofmt,
+			dtype=self.dtype, prior=self.prior.new(), outputs=self.outputs)
+	def add_obs(self, id, obs, iN, iNd, pcut=None):
 		"""Add and process an observation. "obs" should be an Observation axis manager,
 		iN a noise model, representing the inverse noise covariance matrix,
 		and iNd the result of applying the noise model to the detector time-ordered data."""
 		iNd     = iNd.copy() # This copy can be avoided if build_obs is split into two parts
-		pcut    = pmat.PmatCutFull(obs.cuts, dev=self.dev)
+		# Allow caller to pass own pcut, but usually we make it ourselves
+		if pcut is None:
+			pcut = pmat.PmatCutFull(obs.cuts, dev=self.dev)
 		# Build our RHS
 		obs_rhs = self.dev.np.zeros(pcut.ndof, self.dtype)
 		pcut.backward(iNd, obs_rhs)
-		obs_rhs = obs_rhs.get()
+		obs_rhs = self.dev.get(obs_rhs)
 		# Build our preconditioner.
 		obs_div = self.dev.np.ones(pcut.ndof, self.dtype)
 		iNd[:]   = 0
 		pcut.forward(iNd, obs_div)
 		iN.white(iNd)
 		pcut.backward(iNd, obs_div)
-		obs_idiv = 1/self.dev.get(obs_div) # back to the cpu
+		obs_div = self.dev.get(obs_div) # back to the cpu
 		self.data[id] = bunch.Bunch(pcut=pcut, i1=self.off, i2=self.off+pcut.ndof)
 		self.off += pcut.ndof
 		self.rhs.append(obs_rhs)
-		self.idiv.append(obs_idiv)
+		self.div.append(obs_div)
 		self.dev.garbage_collect()
 	def prepare(self):
 		"""Process the added observations, determining our degrees of freedom etc.
 		Should be done before calling forward and backward."""
 		if self.ready: return
-		self.rhs = np.concatenate(self.rhs)  if len(self.rhs) > 0 else np.zeros(0, self.dtype)
-		self.idiv= np.concatenate(self.idiv) if len(self.rhs) > 0 else np.zeros(0, self.dtype)
+		self.rhs = np.concatenate(self.rhs) if len(self.rhs) > 0 else np.zeros(0, self.dtype)
+		self.div = np.concatenate(self.div) if len(self.rhs) > 0 else np.zeros(0, self.dtype)
+		self.prior.prepare(self)
+		self.prior.iM(self.div)
+		self.prior.b(self.rhs)
+		# Invert to idiv, which is the actual preconditioner
+		self.idiv = 1/self.div
 		self.dof = ArrayZipper(self.rhs.shape, dtype=self.dtype, comm=self.comm)
 		self.ready = True
 	def forward(self, id, gtod, gjunk):
@@ -587,7 +871,8 @@ class SignalCutFull(Signal):
 		if self.comm is not None:
 			done = self.comm.allreduce(done)==self.comm.size
 		return done
-	def write(self, prefix, m, tag="map", suffix="", force=False):
+	def write(self, prefix, m, tag=None, suffix="", force=False):
+		if tag is None: tag = "map" # e.g. cut_map as opposed to cut_ivar
 		if not force and tag not in self.outputs: return
 		import h5py
 		if self.comm is None:
@@ -602,18 +887,22 @@ class SignalCutFull(Signal):
 	valid_outputs = ["map"]
 
 class SignalCutPoly(SignalCutFull):
-	def __init__(self, comm, dev=None, order=3, bsize=400, precon="none", name="cut",
-			ofmt="{name}_{rank:02}", dtype=np.float32, outputs=[]):
+	def __init__(self, comm, dev=None, order=3, bsize=400, precon="var", name="cut",
+			ofmt="{name}_{rank:02}", dtype=np.float32, prior=None, outputs=[]):
 		"""Signal for handling the ML solution for the values of the cut samples."""
-		SignalCutFull.__init__(self, comm, dev=dev, name=name, ofmt=ofmt, dtype=dtype, outputs=outputs)
+		SignalCutFull.__init__(self, comm, dev=dev, name=name, ofmt=ofmt, dtype=dtype, prior=prior, outputs=outputs)
 		self.order  = order
 		self.bsize  = bsize
 		self.basis  = gutils.legbasis(order, bsize)
 		self.prec   = precon
-		if precon != "none":
-			raise NotImplementedError("SignalCutPoly precons other than 'none' currently don't work")
+		#if precon != "none":
+		#	raise NotImplementedError("SignalCutPoly precons other than 'none' currently don't work, but got '%s'" % str(precon))
 		if precon == "leginv":
 			self.ibases = gutils.leginverses(self.basis)
+	def new(self):
+		return SignalCutPoly(self.comm, dev=self.dev, order=self.order, bsize=self.bsize,
+			precon=self.prec, name=self.name, ofmt=self.ofmt, dtype=self.dtype,
+			prior=self.prior.new(), outputs=self.outputs)
 	def add_obs(self, id, obs, iN, iNd):
 		"""Add and process an observation. "obs" should be an Observation axis manager,
 		iN a noise model, representing the inverse noise covariance matrix,
@@ -626,40 +915,164 @@ class SignalCutPoly(SignalCutFull):
 		obs_rhs = self.dev.get(obs_rhs)
 		# Build our preconditioner. We have precomputed the basis.dot(basis.T) inverse for
 		# all block lengths, so we just read out the appropriate one for each block.
-		# TODO: Understand why the none-preconditioner suddenly works fine, while
-		# the other two breaks convergence. Apparently this only happens when I include
-		# 1/ivar in them, otherwise they don't hurt but also don't beat none. Very
-		# strange.
 		if self.prec == "leginv":
-			obs_idiv = self.ibases[self.dev.get(pcut.lens)-1] / self.dev.get(iN.ivar[pcut.dets])[:,None,None]
+			obs_div = self.dev.get(iN.ivar[pcut.dets])[:,None,None] / self.ibases[self.dev.get(pcut.lens)-1]
 		elif self.prec == "var":
-			obs_idiv = 1/self.dev.get(iN.ivar[pcut.dets])
+			# diag(B'W"B). Assuming an orthogonal basis, this would be
+			# np.sum(B**2,1)*iN.ivar, which would be ncut*2/(2i+1)*iN.ivar,
+			# where i is the order. For shorter cuts, the 2/(2i+1) factor
+			# would be closer to 1, but we can still use it. In practice, I found
+			# that I get poor convergence if I use pcut.lens instead of self.bsize.
+			# I don't understand why. I hope this lack of understanding doesn't mean
+			# cut issues will keep haunting my maps
+			i       = np.arange(self.order+1)
+			norm    = 2/(2*i+1)
+			obs_div = norm * self.dev.get(self.bsize*iN.ivar[pcut.dets])[:,None]
+			utils.remove_nan(obs_div)
 		elif self.prec == "none":
-			obs_idiv = [1]
+			# This "preconditioner" performs horribly. The cuts stay at their initial value
+			obs_div = [1]
 		else: raise ValueError("Unknown precon '%s'" % str(self.prec))
 		self.data[id] = bunch.Bunch(pcut=pcut, i1=self.off, i2=self.off+pcut.ndof)
 		self.off += pcut.ndof
 		self.rhs.append(obs_rhs)
-		self.idiv.append(obs_idiv)
+		self.div.append(obs_div)
+		# self.idiv gets created in pepare(), inherited from SignalCutFull
 		self.dev.garbage_collect()
 	def precon(self, junk):
-		# For some reason this fails with negative residuals when I use this well-motivated
-		# and symmetric preconditioner, but suddenly works fine when I use no preconditioner at all.
 		if self.prec == "leginv":
 			bjunk = junk.reshape(-1, self.basis.shape[0])
 			bjunk = np.einsum("iab,ib->ia", self.idiv, bjunk)
 			return bjunk.reshape(-1)
 		elif self.prec == "var":
 			bjunk = junk.reshape(-1, self.basis.shape[0]).copy()
-			bjunk *= self.idiv[:,None]
+			bjunk *= self.idiv
 			return bjunk.reshape(-1)
 		elif self.prec == "none":
 			return junk.copy()
 		else: raise ValueError("Unknown precon '%s'" % str(self.prec))
 
+# Sub-sampling: SignalSrcSamp and SignalSubSamp. These differ by
+# how they are targeted. SignalSrcSamp targets all samples inside a mask.
+# SignalSubSamp targets samples with a high residual from a previous pass.
+# In both cases they work, but convergence is slow, with an oscillating
+# checkerboard pattern in targeted areas that decays over hundreds of CG
+# steps. This is mostly visible in polarisation and for bright signals
+# like Saturn.
+
+class SignalSrcSamp(SignalCutFull):
+	def __init__(self, mask, comm, sys="equ", rapod=2*utils.arcmin, amap=None,
+			prior=None, dev=None, name="srcsamp", ofmt="{name}_{rank:02}",
+			dtype=np.float32, outputs=[]):
+		"""Signal for handling the ML solution for the values of the cut samples."""
+		if prior is None: prior = PriorSrcSamp()
+		SignalCutFull.__init__(self, comm, prior=prior, dtype=dtype, dev=dev,
+			name=name, ofmt=ofmt, outputs=outputs)
+		# Mask is 1 for bad regions, 0 for good. It's not distributed, so should probably
+		# be lower resolution
+		self.mask  = mask
+		self.sys   = sys
+		self.rapod = rapod
+		# The apodization map is only used for the prior. It goes from zero outside to
+		# 1 a distance rapod from the edge, or it can be passed by the user, and
+		# specifices how rapidly the extra degrees of freedom turn on
+		if amap is None:
+			amap  = (mask[0]>0).distance_transform(rmax=rapod).astype(dtype)
+			amap /= rapod
+		amap = socal.pmap_prep_map(amap)
+		self.amap  = amap
+		# Will hold the apod vals per sample after prepare
+		self.avals = []
+	def reset(self):
+		SignalCutFull.reset(self)
+		self.avals = []
+	def new(self):
+		return SignalSrcSamp(self.mask, self.comm, sys=self.sys,
+			rapod=self.rapod, amap=self.amap, dev=self.dev, name=self.name, ofmt=self.ofmt,
+			dtype=self.dtype, prior=self.prior.new(), outputs=self.outputs)
+	def add_obs(self, id, obs, iN, iNd):
+		# Start by building our "cuts", which represent our degrees of freedom
+		# Safe to use ft and pointing pools here, even though mask2cut_map
+		# uses it internally. add_obs is also never called while precalc is in action
+		cuts = socal.mask2cut_map(obs, self.mask, sys=self.sys, dev=self.dev,
+			tod_pool=self.dev.pools["ft"], work_pool=self.dev.pools["pointing"])
+		pcut = pmat.PmatCutFull(cuts, clear=False, dev=self.dev)
+		SignalCutFull.add_obs(self, id, obs, iN, iNd, pcut=pcut)
+		# Evaluate amap for our dofs
+		lmap = tiling.enmap2lmap(self.amap, dev=self.dev)
+		pmap = pmat.PmatMap(lmap.fshape, lmap.fwcs, obs.ctime, obs.boresight,
+			obs.point_offset, obs.polangle, sys=self.sys, partial=True, dtype=obs.tod.dtype, dev=self.dev)
+		atod = self.dev.pools["ft"].zeros(obs.tod.shape, obs.tod.dtype)
+		pmap.forward(atod, lmap.lmap)
+		self.avals.append(self.dev.get(cuts.extract(atod, dev=self.dev)))
+	def prepare(self):
+		"""Process the added observations, determining our degrees of freedom etc.
+		Should be done before calling forward and backward."""
+		if self.ready: return
+		self.avals = np.concatenate(self.avals) if len(self.avals) > 0 else np.zeros(0, self.dtype)
+		# This initializes our prior too
+		SignalCutFull.prepare(self)
+
+class SignalSubSamp(SignalCutFull):
+	"""Like SignalSrcSamp, but regions are built automatically based on high-residual
+	parts of the tod using a previous pass. This has no effect on the first pass
+	(determined by whether process_resid is called or not). The corresponding prior
+	is PriorSubSamp."""
+	def __init__(self, comm, bsize=25, tol=5, prior=None, dev=None, name="subsamp", ofmt="{name}_{rank:02}",
+			dtype=np.float32, outputs=[]):
+		SignalCutFull.__init__(self, comm, prior=prior, dtype=dtype, dev=dev,
+			name=name, ofmt=ofmt, outputs=outputs)
+		self.bsize = bsize
+		self.tol   = tol
+		self.prior = prior or PriorSubSamp()
+		self.extra = {}
+		self.cvars = []
+	def reset(self):
+		SignalCutFull.reset(self)
+		self.extra = {}
+		self.cvars = []
+	def new(self):
+		return SignalSubSamp(self.comm, bsize=self.bsize, tol=self.tol, dev=self.dev,
+			name=self.name, ofmt=self.ofmt, dtype=self.dtype, prior=self.prior.new(),
+			outputs=self.outputs)
+	def process_resid(self, id, obs, iN, resid):
+		# Will allocate extra degrees of freedom in regions with high
+		# residual variance compared to the white noise level. Calculate
+		# the variance in blocks, keeping it relatively local while
+		# avoiding the ringing we would get from a filter-based approach
+		blocks = gutils.blockify(resid, self.bsize)
+		bvars  = self.dev.np.var(blocks,-1)
+		bad    = bvars > iN.ivar[:,None]**-1 * self.tol**2
+		cuts   = socal.mask2cut_tod(bad, dev=self.dev)
+		# Extract the vars for each region. These will be used in the prior
+		cvars  = self.dev.get(cuts.extract(bvars, dev=self.dev))
+		# To full resolution. NB! We keep cvars low-res here, and only upgrade it
+		# later to save a bit of memory
+		cuts.starts *= self.bsize
+		cuts.lens   *= self.bsize
+		cuts.nsamp   = resid.shape[1]
+		self.extra[id] = [cuts, cvars]
+	def add_obs(self, id, obs, iN, iNd):
+		# Will do nothing if we didn't get a resid
+		if id not in self.extra: return
+		cuts, cvars = self.extra[id]
+		pcut = pmat.PmatCutFull(cuts, clear=False, dev=self.dev)
+		SignalCutFull.add_obs(self, id, obs, iN, iNd, pcut=pcut)
+		# Restore cvars to full resolution, which we skipped in process_resid
+		cvars = np.repeat(cvars, self.bsize)
+		self.cvars.append(cvars)
+	def prepare(self):
+		"""Process the added observations, determining our degrees of freedom etc.
+		Should be done before calling forward and backward."""
+		if self.ready: return
+		self.cvars = np.concatenate(self.cvars) if len(self.cvars) > 0 else np.zeros(0, self.dtype)
+		# This initializes our prior too
+		SignalCutFull.prepare(self)
+
 class SignalElMod(Signal):
-	def __init__(self, comm, order=1, dev=None, name="elmod", ofmt="{name}", dtype=np.float32, outputs=["map"]):
-		Signal.__init__(self, name, ofmt, outputs, ext="txt")
+	def __init__(self, comm, order=1, dev=None, name="elmod", ofmt="{name}", dtype=np.float32,
+		prior=None, outputs=["map"]):
+		Signal.__init__(self, name, ofmt, outputs, ext="txt", prior=prior)
 		self.comm  = comm
 		self.dev   = dev or device.get_device()
 		self.order = order
@@ -674,10 +1087,13 @@ class SignalElMod(Signal):
 		self.rhs   = []
 		self.idiv  = []
 		self.data  = {}
+	def new(self):
+		return SignalElMod(self.comm, order=self.order, dev=self.dev, name=self.name, ofmt=self.ofmt,
+			dtype=self.dtype, prior=self.prior.new(), outputs=self.outputs)
 	def add_obs(self, id, obs, iN, iNd):
 		iNd     = iNd.copy() # This copy can be avoided if build_obs is split into two parts
 		pcut    = pmat.PmatCutFull(obs.cuts, dev=self.dev)
-		pel     = pmat.PmatElMod(obs.boresight[1], order=self.order, dev=self.dev, dtype=self.dtype)
+		pel     = pmat.PmatElMod(obs.boresight[0], order=self.order, dev=self.dev, dtype=self.dtype)
 		# Build our RHS
 		ndet    = obs.tod.shape[0]
 		ndof    = ndet*self.order
@@ -685,13 +1101,14 @@ class SignalElMod(Signal):
 		pcut.clear(iNd)
 		pel.backward(iNd, obs_rhs)
 		obs_rhs = self.dev.get(obs_rhs)
-		# Build our preconditioner. Fully diagonal for now
+		# Build our preconditioner. Fully diagonal for now.
 		obs_div = self.dev.np.ones((ndet,pel.order), self.dtype)
 		iNd[:]   = 0
 		pel.forward(iNd, obs_div)
 		#pcut.clear(iNd) # unnecessary since white is diagonal
 		iN.white(iNd)
 		pcut.clear(iNd)
+		obs_div[:] = 0
 		pel.backward(iNd, obs_div)
 		obs_idiv = 1/self.dev.get(obs_div) # back to the cpu
 		self.data[id] = bunch.Bunch(pel=pel, ndet=ndet, i1=self.off, i2=self.off+ndof)
@@ -705,6 +1122,9 @@ class SignalElMod(Signal):
 		if self.ready: return
 		self.rhs = np.concatenate(self.rhs)  if len(self.rhs) > 0 else np.zeros(0, self.dtype)
 		self.idiv= np.concatenate(self.idiv) if len(self.rhs) > 0 else np.zeros(0, self.dtype)
+		self.prior.prepare(self)
+		self.prior.b(self.rhs)
+		self.prior.iM(self.idiv)
 		self.dof = ArrayZipper(self.rhs.shape, dtype=self.dtype, comm=self.comm)
 		self.ready = True
 	def forward(self, id, gtod, gamp):
@@ -722,7 +1142,8 @@ class SignalElMod(Signal):
 	def owork(self): return self.dev.np.zeros(self.rhs.shape, self.rhs.dtype)
 	# have [id][ndet,order] values. Best as just a text file with
 	# one line per tod and columns of det-order?
-	def write(self, prefix, m, tag="map", suffix="", force=False):
+	def write(self, prefix, m, tag=None, suffix="", force=False):
+		if tag is None: tag = "map" # e.g. cut_map as opposed to cut_ivar
 		if not force and tag not in self.outputs: return
 		# Collect info on root node
 		my_ids   = np.array([id for id in self.data])
@@ -760,20 +1181,122 @@ class SignalElMod(Signal):
 	# e.g. rhs and ivar. It doesn't mean an actual sky map
 	valid_outputs = ["map"]
 
+class SignalPickup(Signal):
+	def __init__(self, comm, res=15*utils.arcmin, phase=False,
+			prior=None, dev=None, name="pickup", ofmt="{name}_{id}",
+			dtype=np.float32, outputs=[]):
+		Signal.__init__(self, name=name, ofmt=ofmt, outputs=outputs, ext="fits")
+		self.comm  = comm
+		self.dev   = dev   or self.get_device()
+		self.prior = prior or PriorDiv()
+		self.dtype = dtype
+		self.phase = phase
+		self.res   = res
+		self.off   = 0
+		self.data  = {}
+		self.rhs   = []
+		self.idiv  = []
+	def reset(self):
+		Signal.reset(self)
+		self.dof  = 0
+		self.data = {}
+		self.rhs  = []
+		self.idiv = []
+	def new(self): return SignalPickup(self.comm, res=self.res, phase=self.phase,
+			prior=self.prior.new(), dev=self.dev, name=self.name, ofmt=self.ofmt,
+			dtype=self.dtype, outputs=self.outputs)
+	def add_obs(self, id, obs, iN, iNd):
+		iNd     = iNd.copy() # This copy can be avoided if build_obs is split into two parts
+		pcut    = pmat.PmatCutFull(obs.cuts, dev=self.dev)
+		P       = pmat.PmatPickup(obs.boresight[1], self.res, phase=self.phase, dev=self.dev)
+		# Build our RHS
+		ndet    = obs.tod.shape[0]
+		obs_rhs = self.dev.np.zeros((ndet,P.nx), self.dtype)
+		pcut.clear(iNd)
+		P.backward(iNd, obs_rhs)
+		obs_rhs = self.dev.get(obs_rhs)
+		# Build our preconditioner. Fully diagonal for now.
+		obs_div = self.dev.np.ones((ndet,P.nx), self.dtype)
+		iNd[:]   = 0
+		P.forward(iNd, obs_div)
+		#pcut.clear(iNd) # unnecessary since white is diagonal
+		iN.white(iNd)
+		pcut.clear(iNd)
+		obs_div[:] = 0
+		P.backward(iNd, obs_div)
+		with utils.nowarn():
+			obs_idiv = utils.without_nan(1/self.dev.get(obs_div)) # back to the cpu
+		# Keep track of our degrees of freedom
+		ndof = obs_rhs.size
+		self.data[id] = bunch.Bunch(P=P, ndet=ndet, i1=self.off, i2=self.off+ndof)
+		self.off += ndof
+		self.rhs.append(obs_rhs.reshape(-1))
+		self.idiv.append(obs_idiv.reshape(-1))
+		self.dev.garbage_collect()
+	def prepare(self):
+		"""Process the added observations, determining our degrees of freedom etc.
+		Should be done before calling forward and backward."""
+		if self.ready: return
+		self.rhs = np.concatenate(self.rhs)  if len(self.rhs)  > 0 else np.zeros(0, self.dtype)
+		self.idiv= np.concatenate(self.idiv) if len(self.idiv) > 0 else np.zeros(0, self.dtype)
+		self.prior.prepare(self)
+		self.prior.b(self.rhs)
+		self.prior.iM(self.idiv)
+		self.dof = ArrayZipper(self.rhs.shape, dtype=self.dtype, comm=self.comm)
+		self.ready = True
+	def forward(self, id, tod, pickup):
+		if id not in self.data: return
+		d = self.data[id]
+		d.P.forward(tod, pickup[d.i1:d.i2].reshape((d.ndet,d.P.nx)))
+	def backward(self, id, tod, pickup):
+		if id not in self.data: return
+		d = self.data[id]
+		d.P.backward(tod, pickup[d.i1:d.i2].reshape((d.ndet,d.P.nx)))
+	def precon(self, pickup):
+		return pickup*self.idiv
+	def to_work  (self, x): return self.dev.np.array(x)
+	def from_work(self, x): return self.dev.get(x)
+	def owork(self): return self.dev.np.zeros(self.rhs.shape, self.rhs.dtype)
+	def write(self, prefix, m, tag=None, suffix="", force=False):
+		if tag is None: tag = "map" # e.g. cut_map as opposed to cut_ivar
+		if not force and tag not in self.outputs: return
+		# Will output a file per obs
+		for id, d in self.data.items():
+			if self.phase: pickup = np.moveaxis(m[d.i1:d.i2].reshape((d.ndet,2,d.P.nx//2)),1,0)
+			else:          pickup = m[d.i1:d.i2].reshape((d.ndet,d.P.nx))
+			wcs    = wcsutils.explicit(crval=[d.P.baz0/utils.degree,0], cdelt=[d.P.dbaz/utils.degree,1], crpix=[1,1])
+			pickup = enmap.enmap(pickup, wcs, copy=False)
+			oname  = self.ofmt.format(name=self.name, id=id.replace(":","_"))
+			oname = "%s%s_%s%s.%s" % (prefix, oname, tag, suffix, self.ext)
+			enmap.write_map(oname, pickup)
+		return None
+	def written(self, prefix):
+		# No way to check this given the per-id name format
+		return True
+	def write_misc(self, prefix):
+		if "rhs"  in self.outputs: self.write(prefix, self.rhs, tag="rhs")
+		if "ivar" in self.outputs: self.write(prefix, gutils.safe_inv(self.idiv), tag="ivar")
+		if "div"  in self.outputs: self.write(prefix, gutils.safe_inv(self.idiv), tag="ivar")
+		if "bin"  in self.outputs: self.write(prefix, self.precon(self.rhs), tag="bin")
+	valid_outputs = ["map","ivar","rhs","div","bin"]
+
 # Actually, doing this as an actual Signal might be cleanest.
 # Requries no changes to Mapmaker, make_map, etc.
 # Slightly hacky since it would have no degrees of freedom though.
 class SignalInfo(Signal):
-	def __init__(self, comm, dev=None):
+	info_dtype = [("id","S40"),("band","S4"),("ctime","d"),("dur","d"),("az","d"),
+		("waz","d"),("el","d"),("wel","d"),("roll","d"),("wroll","d"),("sens","d")]
+	def __init__(self, comm, dtype=np.float32, dev=None):
 		Signal.__init__(self, name="info", ofmt="{name}", outputs=["info"], ext="hdf")
 		self.comm  = comm
 		self.dev   = dev if dev is not None else device.get_gevice()
-		self.dof   = ArrayZipper(0, dtype=np.float32)
-		self.rhs   = np.zeros(0, dtype=np.float32)
+		self.dof   = ArrayZipper(0, dtype=dtype)
+		self.rhs   = np.zeros(0, dtype=dtype)
 		self.info  = []
 	def reset(self):
 		self.info  = []
 		self.ready = False
+	def new(self): return SignalInfo(self.comm, dev=self.dev)
 	def add_obs(self, id, obs, iN, iNd):
 		srate = (len(obs.ctime)-1)/(obs.ctime[-1]-obs.ctime[0])
 		# Get the scanning info. These are *after* the pointing
@@ -784,190 +1307,264 @@ class SignalInfo(Signal):
 		def cenw(arr):
 			v1, v2 = utils.minmax(arr)
 			return (v1+v2)/2, v2-v1
+		# The raw pointing can have el > 90 etc, but this is lost when the
+		# poitning is normalized. Restore the lost info here since it can
+		# matter for systematics. ::10 is just to speed things up
+		bore = restore_winding(obs.boresight[:,::10], obs.bore_ref)
 		ctime,  dur   = leftw(obs.ctime)
-		az,     waz   = cenw(obs.boresight[1])
-		el,     wel   = cenw(obs.boresight[0])
-		roll,   wroll = cenw(obs.boresight[2])
-		# Detector info
-		dsens = (iN.ivar*srate)**-0.5
-		# Center and radius per band
-		self.info.append(bunch.Bunch(
-			id=id, ctime=ctime, dur=dur, az=az, waz=waz, el=el, wel=wel, roll=roll, wroll=wroll,
-			dsens=dsens, dets=obs.dets, detids=obs.detids, bands=obs.bands,
-			offs=obs.point_offset))
+		az,     waz   = cenw(bore[1])
+		el,     wel   = cenw(bore[0])
+		roll,   wroll = cenw(bore[2])
+		# Only track per-band sensitivity for now, until I design a system
+		# that doesn't overflow the 4 giga-element mpi communication buffer
+		# when reducing
+		ubands, binds = np.unique(obs.bands, return_inverse=True)
+		bivar = np.bincount(binds, self.dev.get(iN.ivar*srate))
+		for bi, band in enumerate(ubands):
+			row = np.zeros(1, self.info_dtype).view(np.recarray)
+			row.id,    row.band = id,    band
+			row.ctime, row.dur  = ctime, dur
+			row.az,    row.el,  row.roll  = az,  el,  roll
+			row.waz,   row.wel, row.wroll = waz, wel, wroll
+			row.sens = bivar[bi]**-0.5
+		self.info.append(row)
 	def owork(self): return np.zeros(self.rhs.shape, self.rhs.dtype)
 	def prepare(self):
-		# high-level gather. Hopefully not too high overhead
-		info = self.comm.gather(self.info)
-		if self.comm.rank == 0: self.info = sum(info,[])
+		self.info = np.array(self.info, dtype=self.info_dtype).reshape(-1)
+		self.info = utils.allgatherv(self.info, self.comm).view(np.recarray)
 		self.ready = True
 	def written(self, prefix):
-		return os.path.isfile(prefix + "info.hdf")
+		return os.path.isfile(prefix + "info.txt")
 	def write_misc(self, prefix):
 		# We only have a misc product, nothing we're actually solving for
 		if "info" not in self.outputs: return
 		if self.comm.rank != 0: return
-		nobs   = len(self.info)
-		# Loop through and find the full set of ids and dets
-		ids, detids = [], []
-		bands = {}
-		for row in self.info:
-			ids.append(row.id)
-			detids.append(row.detids)
-			for detid, band in zip(row.detids, row.bands):
-				bands[detid] = band
-		ids    = np.char.encode(np.array(ids))
-		detids = np.unique(np.concatenate(detids))
-		bands  = np.array([bands[detid] for detid in detids])
-		ndet   = len(detids)
-		# Sort dets by detid and obs by id
-		order_obs = np.argsort(ids)
-		order_det = np.argsort(detids)
-		detids    = detids[order_det]
-		bands     = bands [order_det]
-		# Get the sensitivity per band
-		ubands, order, edges = utils.find_equal_groups_fast(bands)
-		nband     = len(ubands)
-		nperband  = edges[1:]-edges[:-1]
-		# Some of our info fits nicely into a simple per-obs table
-		obstab = np.zeros(nobs, [("id",ids.dtype),("ctime","f"),("dur","f"),
-			("az","f"),("waz","f"),("el","f"),("wel","f"),
-			("roll","f"),("wroll","f"),("ndet","i"),("sens","%df"%nband)]).view(np.recarray)
-		simple_fields = ["ctime","dur","az","waz","el","wel","roll","wroll"]
-		deg_fields = ["az","waz","el","wel","roll","wroll"]
-		for i, ri in enumerate(order_obs):
-			row = self.info[ri]
-			obstab[i].id   = row.id
-			obstab[i].ndet = len(row.detids)
-			for field in simple_fields:
-				obstab[i][field] = row[field]
-			# Get the band sensitvity
-			inds  = utils.find(detids, row.detids)
-			dsens = self.dev.get(row.dsens)
-			for bi, band in enumerate(ubands):
-				good = bands[inds]==band
-				band_dsens = dsens[good]
-				if band_dsens.size == 0: continue
-				band_sens  = np.sum(band_dsens**-2)**-0.5
-				obstab[i].sens[bi] = band_sens
-		# to degrees
-		for field in deg_fields:
-			obstab[field] /= utils.degree
-		# Build obs,dsens matrix. A problem with this matrix is that it is
-		# quite sparse for multi-tube obsjoint or multi-wafer waferjoint, and can get
-		# pretty big. It would be more useful to separate out the dense blocks, but
-		# not easy to do this automatically. Basically a boolean svd.
-		# Will leave it as is for now
-		dsens = np.zeros((nobs,ndet), np.float32)
-		for i, ri in enumerate(order_obs):
-			row  = self.info[ri]
-			inds = utils.find(detids, row.detids)
-			dsens[i,inds] = self.dev.get(row.dsens)
-		res = bunch.Bunch(obstab=obstab, detids=detids, bands=bands, ubands=ubands, dsens=dsens)
-		bunch.write(prefix + "info.hdf", res)
-		# Also write obstab to simple text file, since the info files are a bit tedious to
-		# deal with for quick inspection
-		idlen = max([len(row.id) for row in obstab])
+		idlen = int(np.max(np.char.str_len(self.info.id)))
 		with open(prefix + "info.txt", "w") as ofile:
-			msg = "#%*s %10s  %6s %8s %7s %7s %5s %8s %5s " % (idlen-1, "id", "ctime",
-				"dur", "az", "waz", "el", "wel", "roll", "wroll")
-			for bname in ubands:
-				msg += " n%4s %7s" % (bname, "sens")
+			msg = "#%*s %4s %10s  %6s %8s %7s %7s %5s %8s %5s %7s" % (idlen-1, "id", "band", "ctime",
+				"dur", "az", "waz", "el", "wel", "roll", "wroll", "sens")
 			ofile.write(msg + "\n")
-			for row in obstab:
-				msg = "%*s %10.0f  %6.1f %8.3f %7.3f %7.3f %5.3f %8.3f %5.3f " % (
-						idlen, row.id.decode(), row.ctime, row.dur, row.az, row.waz, row.el, row.wel,
-						row.roll, row.wroll,
+			for row in self.info:
+				msg = "%*s %4s %10.0f %6.1f  %8.3f %7.3f %7.3f %5.3f %8.3f %5.3f  %7.3f" % (
+						idlen, row.id.decode(), row.band.decode(), row.ctime, row.dur,
+						row.az/utils.degree, row.waz/utils.degree,
+						row.el/utils.degree, row.wel/utils.degree,
+						row.roll/utils.degree, row.wroll/utils.degree,
+						row.sens,
 				)
-				for bname, nper, bsens in zip(ubands, nperband, row.sens):
-					msg += " %5d %7.3f" % (nper, bsens)
 				ofile.write(msg + "\n")
 
 	valid_outputs = ["info"]
 
+class Prior:
+	def prepare(self, signal): pass
+	def new(self): return Prior()
+	def A(self, ival, oval): pass # update oval with LHS prior
+	def iM(self, iprec): pass # update inverse preconditioner
+	def b(self, val): pass # update val with RHS prior
+
+class PriorDisk(Prior):
+	def __init__(self, r=30*utils.arcmin, strength=1e5, center=(0,0)):
+		self.r = r
+		self.strength = strength
+		self.center   = np.array(center, dtype=float)
+		self.penalty  = None
+	def prepare(self, signal):
+		"""Call with a SignalMap. Will use its geometry to build its own prior mask,
+		and also update the iprior to compensate"""
+		posmap = signal.tiledist.dposmap()
+		mask   = utils.angdist(posmap, self.center[:,None,None,None]) > self.r
+		# Get the non-mixed parts of the diagonal
+		if signal.iprec.ndim < 5: ivar = signal.iprec
+		else: ivar = np.moveaxis(np.diagonal(signal.iprec, axis1=1, axis2=2),-1,1)
+		# Make mask broadcast
+		mask = mask[(slice(None),)+(None,)*(ivar.ndim-mask.ndim)]
+		self.penalty = ivar*mask*self.strength
+	def new(self): return PriorDisk(r=self.r, strength=self.strength, center=self.center)
+	def iM(self, iprec):
+		if iprec.ndim < 5: iprec += self.penalty
+		else:
+			for i in range(iprec.shape[1]):
+				iprec[:,i,i] += self.penalty[:,i]
+	def A(self, ival, oval):
+		oval += self.penalty*ival
+
+class PriorSrcSamp(Prior):
+	def __init__(self, strength=1e-1, edge=100):
+		self.strength = strength
+		self.edge     = edge
+		self.penalty  = None
+	def prepare(self, signal):
+		"""Call with a SignalSrcSamp."""
+		# Our prior is that our extra degrees of freedom are zero. The strength
+		# should be ivar*strength in the middle, growing to high values at the edge
+		self.penalty = self.strength*self.edge**(1-signal.avals)*signal.div
+		#self.penalty = 1e-10
+		print("avals", utils.minmax(signal.avals), signal.avals.dtype)
+		print("div", utils.minmax(signal.div), signal.div.dtype)
+		print("penalty", utils.minmax(self.penalty), self.penalty.dtype)
+	def new(self): return PriorSrcSamp(strength=self.strength, edge=self.edge)
+	def iM(self, iprec):
+		iprec += self.penalty
+	def A(self, ival, oval):
+		oval += self.penalty*ival
+
+class PriorSubSamp(Prior):
+	def __init__(self, strength=10):
+		self.strength = strength
+		self.penalty  = None
+	def prepare(self, signal):
+		"""Call with a SignalSubSamp."""
+		self.penalty = self.strength/signal.cvars
+	def new(self): return PriorSubSamp(strength=self.strength)
+	def iM(self, iprec):
+		iprec += self.penalty
+	def A(self, ival, oval):
+		oval += self.penalty*ival
+
+class PriorDiv(Prior):
+	def __init__(self, strength=1e-3):
+		self.strength = strength
+		self.penalty  = None
+	def prepare(self, signal):
+		with utils.nowarn():
+			self.penalty = self.strength/signal.idiv
+			gutils.remove_nan(self.penalty)
+	def new(self): return PriorDiv(strength=self.strength)
+	def iM(self, iprec):
+		iprec += self.penalty
+	def A(self, ival, oval):
+		oval += self.penalty*ival
+
+def restore_winding(bore, ref):
+	el,  az,  roll  = bore
+	el0, az0, roll0 = ref
+	# First handle the overpoleness. We assume that the raw el
+	# was in the range -90:180, and that it didn't cross the
+	# 90 during an obs
+	if el0 > np.pi/2:
+		el   = np.pi - el
+		az   = np.pi + az
+		roll = np.pi + roll
+	# Then unwind to avoid jumps
+	el   = utils.unwind(el,   ref=el0)
+	az   = utils.unwind(az,   ref=az0)
+	roll = utils.unwind(roll, ref=roll0)
+	return np.array([el, az, roll], bore.dtype)
+
+config.default("tdump", "none", "Dump a detector tod and model, for debugging")
+class TDumper:
+	def __init__(self, mapmaker, prefix=""):
+		self.tdump    = config.get("tdump")
+		self.active   = self.tdump != "none"
+		if self.active:
+			self.ind, self.di = [int(w) for w in self.tdump.split(":")]
+		self.mapmaker = mapmaker
+		self.dev      = mapmaker.dev
+		self.prefix   = prefix
+		self.ctime    = None
+		self.i        = -1
+	def register(self, i, ind, ctime):
+		if not self.active or ind != self.ind: return
+		self.ctime = ctime
+		self.i     = i
+	def write_data(self, ind, tod, name):
+		if not self.active or ind != self.ind: return
+		self.write(self.prefix + name, self.ctime, self.dev.get(tod[self.di])[None])
+	def write_model(self, x, name):
+		# Skip on all but the task where the target index is present
+		if self.i < 0: return
+		data = self.mapmaker.datas[self.i]
+		otod = []
+		vals = self.mapmaker.dof.unzip(x)
+		tod  = self.mapmaker.dev.pools["tod"].zeros((data.ndet, data.nsamp), self.mapmaker.dtype)
+		for si, (signal, val) in enumerate(zip(self.mapmaker.signals,vals)):
+			work = signal.to_work(val)
+			signal.precalc_setup(data.id)
+			tod[:] = 0
+			signal.forward(data.id, tod, work)
+			signal.precalc_free(data.id)
+			otod.append(self.dev.get(tod[self.di]))
+		tod[:] = 0
+		for si, (signal, val) in reversed(list(enumerate(zip(self.mapmaker.signals,vals)))):
+			work = signal.to_work(val)
+			signal.precalc_setup(data.id)
+			signal.forward(data.id, tod, work)
+			signal.precalc_free(data.id)
+		otod.insert(0, self.dev.get(tod[self.di]))
+		otod = np.array(otod)
+		self.write(self.prefix + name, self.ctime, otod)
+	def write(self, prefix, ctime, dettod):
+		np.savetxt(prefix + ".txt", np.concatenate([ctime[None], dettod],0).T, fmt="%20.12e")
+
+catch_map = {
+		"none":     (),
+		"load":     (errors.LoadError,),
+		"recover":  (errors.RecoverableError,),
+		"expected": (errors.ExpectedError,),
+		"all":      (Exception,),
+}
+
+def make_catch_list(ignore):
+	return sum([catch_map[tok] for tok in ignore.split(",")],())
+
 # Mapmaking function
-config.default("taskdist", "semibrute", "Method used to assign tods to mpi tasks")
-def make_map(mapmaker, loader, obsinfo, comm, joint=None, inds=None, prefix=None, dump=[], maxiter=500, maxerr=1e-7, prealloc=True, ignore="recover", cont=False):
+def make_map_core(mapmaker, loadinfo, comm, inds=None, prefix=None, dump=[], maxiter=500, maxerr=1e-7, prealloc=True, ignore="recover", cont=False, dets=None, detids=None, signal_guess=None, restart=False):
 	if prefix is None: prefix = ""
 	# Skip if we're already done
-	if cont and (os.path.exists(prefix + ".empty") or all([signal.written(prefix) for signal in mapmaker.signals])):
+	if cont and (os.path.exists(prefix + ".empty") or os.path.exists(prefix + ".done") or all([signal.written(prefix) for signal in mapmaker.signals])):
 		L.print("Skipped %s: Already done" % prefix, level=2, color=colors.gray)
-		return
-	# Groups is a list of obsinfo entries that should be mapped jointly
-	# (as a big super-tod with full noise correlations)
-	if joint is None: joint = trivial_joint(obsinfo)
-	# Inds is a list of indices into joint groups, giving which groups this mpi task
-	# should care about
-	if inds is None:
-		# Use the first entry in groups as representative
-		gfirst = np.array([g[0] for g in joint.groups])
-		# FIXME: This doesn't know about the coordinate system we're using!
-		# It assumes equatorial coordinates.
-		taskdist = config.get("taskdist")
-		if taskdist == "simple":
-			dist = tiling.distribute_tods_simple(obsinfo[gfirst], comm.size)
-		elif taskdist == "semibrute":
-			dist = tiling.distribute_tods_semibrute(obsinfo[gfirst], comm.size)
-		else:
-			raise ValueError("Unrecognized task distribution method '%s'" % str(taskdist))
-		inds = np.where(dist.owner == comm.rank)[0]
+		return None
+	# Inds is a list of indices into obsinfo that this task will handle
+	if inds is None: inds = distribute_tasks(loadinfo.obsinfo, comm)
 	# Set up exception types we will ignore
-	if   ignore == "all":     etypes, load_catch = (Exception,), "all"
-	elif ignore == "missing": etypes, load_catch = (utils.DataMissing,), "expected"
-	elif ignore == "recover": etypes, load_catch = (utils.DataMissing, gutils.RecoverableError), "all"
-	elif ignore == "none":    etypes, load_catch = (), "none"
-	else: raise ValueError("Unrecognized error ignore setting '%s'" % str(ignore))
+	catch = make_catch_list(ignore)
 	# Accept either a list of integers or a single integer
 	try: dump = list(dump)
 	except TypeError: dump = [dump]
 	dev = mapmaker.dev
-	# Set up memory pools. Setting these up before-hand is
-	# actually more memory-efficient, as long as our estimate is
-	# good.
-	if prealloc and len(inds) > 0:
-		ntot_max = np.max(gutils.obs_group_size(obsinfo, joint.groups, inds=inds, sampranges=joint.sampranges))
-		setup_buffers(dev, ntot_max)
+	if prealloc:
+		loadinfo.prealloc()
+		setup_buffers(dev, loadinfo.obsinfo[inds], dtype=mapmaker.dtype)
+	tdumper = TDumper(mapmaker, prefix=prefix)
 	# Start map from scartch
 	mapmaker.reset()
 	# Add our observations
 	for i, ind in enumerate(inds):
-		name   = joint.names[ind]
-		subids = obsinfo.id[joint.groups[ind]]
 		t1     = time.time()
+		id     = loadinfo.obsinfo.id[ind]
 		try:
-			data  = loader.load_multi(subids, samprange=joint.sampranges[ind], catch=load_catch)
-			# I keep calculating this. It should be a standard member of data
-			# Should probably promote data to a full class
-			srate = (len(data.ctime)-1)/(data.ctime[-1]-data.ctime[0])
-		except etypes as e:
-			L.print("Skipped %d %s: %s" % (ind, name, str(e)), level=2, color=colors.red)
+			data  = loadinfo.load(id, dets=dets, detids=detids)
+		except catch as e:
+			L.print("Skipped %d %s: %s" % (ind, id, str(e)), level=2, color=colors.red)
 			continue
 		if len(data.errors) > 0:
 			# Partial skip
-			L.print("Skipped parts %s" % str(data.errors[-1]), level=2, color=colors.red)
+			L.print("Skipped parts %s" % errors.format_multi_exception(data.errors), level=2, color=colors.red)
 		# Do configurable autocuts that are indpendent of the loading method here.
 		# Might want to wrap it into some higher-level load function.
 		# Autocut and gapfill cost about the same as add_obs, so they definitely
 		# aren't free!
 		t2    = time.time()
-		socal.autocut(data, dev=dev, id=name)
-		# Remove extreme values in the cut areas. This is gentler than trying
-		# and failing to gapfill with realistic noise
-		gutils.gapfill_extreme(data.tod, data.cuts, dev=dev)
-		# Autocalibration. Controlled by config:elmod_cal and config:cmod_cal
-		socal.autocal(data, prefix=prefix + name.replace(":","_") + "_", dev=dev)
+		tdumper.register(i, ind, data.ctime)
+		tdumper.write_data(ind, data.tod, "load")
+		# Autocalibration. Controlled by config:elmod_cal and config:cmod_cal.
+		# Can't be moved into loader as is, because it needs prefix for the optional
+		# write. autocal is not in use anyway...
+		socal.autocal(data, prefix=prefix + id.replace(":","_") + "_", dev=dev)
+		tdumper.write_data(ind, data.tod, "socal")
 		t3    = time.time()
 		try:
-			mapmaker.add_obs(name, data, deslope=False)
-		except etypes as e:
-			L.print("Skipped %d %s: %s" % (ind, name, str(e)), level=2, color=colors.red)
+			mapmaker.add_obs(id, data, deslope=False, signal_guess=signal_guess)
+		except catch as e:
+			L.print("Skipped %d %s: %s" % (ind, id, str(e)), level=2, color=colors.red)
 			continue
 		dev.garbage_collect()
 		del data
 		t4    = time.time()
-		L.print("Processed %d %s in %6.3f. Read %6.3f Autocal %6.3f Add %6.3f" % (ind, name, t4-t1, t2-t1, t3-t2, t4-t3), level=2)
+		L.print("Processed %d %s in %6.3f. Read %6.3f Autocal %6.3f Add %6.3f" % (ind, id, t4-t1, t2-t1, t3-t2, t4-t3), level=2)
 
-	nobs = comm.allreduce(len(mapmaker.data))
+	nobs = comm.allreduce(len(mapmaker.datas))
 	if nobs == 0:
 		L.print("No tods survived!", id=0, level=0, color=colors.red)
 		# Mark as done by making an .empty-file. This is used by cont
@@ -978,272 +1575,241 @@ def make_map(mapmaker, loader, obsinfo, comm, joint=None, inds=None, prefix=None
 
 	mapmaker.prepare()
 	# Write rhs and ivar
-	for signal in mapmaker.signals:
-		signal.write_misc(prefix)
-
+	mapmaker.write_misc(prefix)
 	# Solve the equation system
 	step = None
-	for step in mapmaker.solve(maxiter=maxiter, maxerr=maxerr):
+	x0   = mapmaker.dof.zip(signal_guess.vals) if signal_guess and not restart else None
+	for step in mapmaker.solve(maxiter=maxiter, maxerr=maxerr, x0=x0):
 		# Dump if we're in dump-list, or a multiple of the last entry, but not if
 		# we're on the final iteration anyway, since that would be redundant with
 		# the final result
-		will_dump = len(dump) > 0 and (step.i in dump or (dump[-1] != 0 and step.i % dump[-1] == 0)) and step.i != maxiter
-		if will_dump:
-			for signal, val in zip(mapmaker.signals, step.x):
-				signal.write(prefix, val, suffix="%04d" % step.i)
+		will_dump = len(dump) > 0 and (step.i in dump or (dump[-1] != 0 and step.i % dump[-1] == 0))
+		if will_dump: mapmaker.write(prefix, step.x, suffix="%04d" % step.i)
+		if will_dump: tdumper.write_model(step.x, "sol%04d" % step.i)
 		# Safest to print this *after* writing, so the user can safely abort
 		# when they see the message
 		L.print("CG %4d %15.7e  %6.3f s%s" % (step.i, step.err, step.t, " (write)" if will_dump else ""), id=0, level=1, color=colors.lgreen)
 	# Write the final result, unless we didn't do a single CG step
 	if step is not None:
-		for signal, val in zip(mapmaker.signals, step.x):
-			signal.write(prefix, val)
+		mapmaker.write(prefix, step.x)
+	return mapmaker
 
-def make_maps_perobs(mapmaker, loader, obsinfo, comm, comm_per, joint=None, inds=None, prefix=None, dump=[], maxiter=500, maxerr=1e-7, prealloc=True, ignore="recover", cont=False):
+# Multipass mapmaking
+# 1. In mapmaker.add_obs, evaluate model into extra tod. Subtract before
+#    gapfilling and building noise model. Then add back in
+# 2. In mapmaker.solve, use previous x as x0
+# To do this, we need a way to evaluate old model in the context of
+# a new mapmaker. Easiest if I can create a new empty mapmaker based
+# on the old one.
+# Mapmaking function
+def make_map(mapmaker, loadinfo, comm, inds=None, prefix=None, dump=[], npass=1, maxiter=500, maxerr=1e-7, prealloc=True, ignore="recover", cont=False, dets=None, detids=None, restart=False):
+	"""Like make_map_core, but performs multipass mapmaking. Each pass produces its own set of files.
+	If npass > 1, then the the 1-based pass number appended to the prefix, e.g. pass1, pass2, etc.
+	This function has no overhead compared to make_map when only one pass is used. On subsequent
+	passes, there is a small memory and run-time overhead in needing store and subtract the
+	previous solution.
+	"""
+	if prefix is None: prefix = ""
+	# Skip if we're already done
+	def make_prefix(prefix, ipass):
+		if npass == 1: return prefix
+		else: return "%spass%d_" % (prefix, ipass+1)
+	if cont:
+		first_prefix = make_prefix(prefix,0)
+		final_prefix = make_prefix(prefix,npass-1)
+		cant_run     = os.path.exists(first_prefix + ".empty")
+		done         = all([signal.written(final_prefix) for signal in mapmaker.signals])
+		# .empty and .done play much the same role, but have different meanings.
+		# .empty means it failed, while .done means it ran, but for some reason the files weren't kept
+		done         = done or os.path.exists(first_prefix + ".done")
+		if cant_run or done:
+			L.print("Skipped %s: Already done" % prefix, level=2, color=colors.gray)
+			return
+	# Set up task distribution here. Not really necessary, since make_map would do
+	# so anyway, but doing it here makes it more explicit that we rely on the distribution
+	# being the same between passes.
+	if inds is None: inds = distribute_tasks(loadinfo.obsinfo, comm)
+	# Ok, onto the actual mapmaking passes
+	prev_evaluator = None
+	for ipass in range(npass):
+		pass_prefix = make_prefix(prefix, ipass)
+		mapmaker    = make_map_core(mapmaker.new(), loadinfo, comm, inds=inds, prefix=pass_prefix,
+			dump=dump, maxiter=utils.iorlast(maxiter,ipass), maxerr=utils.iorlast(maxerr,ipass), prealloc=prealloc,
+			ignore=ignore, cont=False, dets=dets, detids=detids, signal_guess=prev_evaluator, restart=restart)
+		if not mapmaker: return None
+		if ipass < npass-1:
+			prev_evaluator = mapmaker.evaluator()
+	return mapmaker
+
+def make_maps_perobs(mapmaker, loadinfo, comm, comm_per, inds=None, prefix=None, dump=[], npass=1, maxiter=500, maxerr=1e-7, prealloc=True, ignore="recover", cont=False, dets=None, detids=None, restart=False):
 	"""Like make_map, but makes one map per subobs. NB! The communicators in the mapmaker
 	signals must be COMM_SELF for this to work."""
-	if joint is None:
-		joint = trivial_joint(obsinfo)
-	if inds is None:
-		inds = list(range(comm.rank, len(joint.groups), comm.size))
-	if prefix is None:
-		prefix = ""
+	obsinfo = loadinfo.obsinfo
+	if inds is None: inds = list(range(comm.rank, loadinfo.nobs, comm.size))
+	if prefix is None: prefix = ""
 	if prealloc:
-		ntot_max = np.max(gutils.obs_group_size(obsinfo, joint.groups, inds=inds, sampranges=joint.sampranges))
-		setup_buffers(mapmaker.dev, ntot_max)
-
+		loadinfo.prealloc()
+		setup_buffers(mapmaker.dev, obsinfo[inds], dtype=mapmaker.dtype)
 	# Map indivdual tods
 	for ind in inds:
-		name    = joint.names[ind]
-		subpre  = prefix + name.replace(":","_") + "_"
-		L.print("Mapping %s" % name)
-		make_map(mapmaker, loader, obsinfo, comm_per, prefix=subpre, dump=dump, joint=joint, inds=[ind], maxiter=maxiter, maxerr=maxerr, prealloc=False, ignore=ignore, cont=cont)
+		id = obsinfo.id[ind]
+		subpre  = prefix + id.replace(":","_") + "_"
+		L.print("Mapping %s" % id)
+		make_map(mapmaker, loadinfo, comm_per, prefix=subpre, dump=dump, inds=[ind], npass=npass, maxiter=maxiter, maxerr=maxerr, prealloc=False, ignore=ignore, cont=cont, dets=dets, detids=detids, restart=restart)
 
-def make_maps_depth1(mapmaker, loader, obsinfo, comm, comm_per, joint=None, prefix=None, dump=[], maxiter=500, maxerr=1e-7, fullinfo=None, prealloc=True, ignore="recover", cont=False):
+config.default("depth1_maxdur", 24, "Max duration in hours for depth-1 maps. Lower values use less memory to store maps. Longer than 24 hours would no longer be depth-1")
+def make_maps_depth1(mapmaker, loadinfo, comm, comm_per, prefix=None, dump=[], npass=1, maxiter=500, maxdur=None, maxerr=1e-7, fullinfo=None, fullquery="obs", prealloc=True, ignore="recover", cont=False, dets=None, detids=None, restart=False):
 	# Find scanning periods. We want to base this on the full
 	# set of observations, so depth-1 maps cover consistent periods
 	# even if 
-	from pixell import bench
 	if prefix   is None: prefix = ""
-	if joint    is None: joint = trivial_joint(obsinfo)
-	# FIXME: might want obs,+bad here, to make the depth-1 periods independent
-	# of our cuts. But currently that causes a segfault in sqlite?
-	if fullinfo is None: fullinfo = loader.query("obs")
-	periods = gutils.find_scan_periods(fullinfo)
-	# Which period each group belongs to. So pinds is [ngroup]
-	gfirst  = np.array([g[0] for g in joint.groups])
-	gpids   = utils.find_range(periods, obsinfo.ctime[gfirst]+obsinfo.dur[gfirst]/2)
+	if fullinfo is None: fullinfo = loadinfo.loader.query(fullquery)
+	obsinfo = loadinfo.obsinfo
+	maxdur  = config.get("depth1_maxdur")*utils.hour
+	periods = gutils.find_scan_periods(fullinfo.obsinfo, maxdur=maxdur)
+	# Which period each obs belongs to. pid = period-id, with a unique integer
+	# for each period (or negative for no-match)
+	pids    = utils.find_range(periods, obsinfo.ctime+obsinfo.dur/2)
 	# Get rid of groups that don't belong to a period. This shouldn't happen
-	bad = gpids<0
+	bad = pids<0
 	if np.any(bad):
-		L.print("Warning: %d obs with no period! %s" % (np.sum(bad), ", ".join(obsinfo.id[gfirst[bad]])), color=colors.red, id=0)
-	# Indices of the groups we will map
+		L.print("Warning: %d obs with no period! %s" % (np.sum(bad), ", ".join(obsinfo.id[bad])), color=colors.red, id=0)
+	# inds = obs-indices
 	inds  = np.where(~bad)[0]
-	# Which period each of those groups belongs to
-	gpids = gpids[inds]
-	# Group the groups by period. group-group i will consist
-	# of groups inds[order[edges[i]:edges[i+1]]]
-	pids, order, edges = utils.find_equal_groups_fast(gpids)
-	my_pinds = list(range(comm.rank, len(pids), comm.size))
+	pids  = pids[inds]
+	# Group by period. pinds = period-indices. These are indices into pids
+	upids, order, edges = utils.find_equal_groups_fast(pids)
+	my_pinds = list(range(comm.rank, len(upids), comm.size))
+	# Group nr. pind = my_pinds[i] consists of obs inds=order[edges[pind]:edges[pind+1]]
 	if prealloc:
-		# Estimate the max memory a group-group needs, and preallocate
-		ntot_max  = 0
-		for pind in my_pinds:
-			my_inds = inds[order[edges[pind]:edges[pind+1]]]
-			ntot    = np.max(gutils.obs_group_size(obsinfo, joint.groups, inds=my_inds, sampranges=joint.sampranges))
-			ntot_max= max(ntot, ntot_max)
-		setup_buffers(mapmaker.dev, ntot_max)
-	# Now loop over and map each of our group-groups
+		loadinfo.prealloc()
+		setup_buffers(mapmaker.dev, obsinfo, dtype=mapmaker.dtype)
 	for pind in my_pinds:
-		pid     = pids[pind]
+		pid     = upids[pind]
 		my_inds = inds[order[edges[pind]:edges[pind+1]]]
 		# Name after period
 		name    = "%10.0f" % periods[pid][0]
 		subpre  = prefix + name + "_"
 		L.print("Mapping period %10.0f:%10.0f with %d obs" % (*periods[pid], len(my_inds)))
-		make_map(mapmaker, loader, obsinfo, comm_per, joint=joint, inds=my_inds, prefix=subpre, dump=dump, maxiter=maxiter, maxerr=maxerr, prealloc=False, ignore=ignore, cont=cont)
+		make_map(mapmaker, loadinfo, comm_per, inds=my_inds, prefix=subpre, dump=dump, npass=npass, maxiter=maxiter, maxerr=maxerr, prealloc=False, ignore=ignore, cont=cont, dets=dets, detids=detids, restart=restart)
 
-# Mapmaking function
-def dump_tod(loader, obsinfo, noise_model, comm, joint=None, inds=None, prefix=None,
-		tdown=500, fdown=250, fdown_lowf=10, fmax_lowf=4, prealloc=True, dev=None, ignore="recover"):
+config.default("fplane_srate",  10.0, "Sample-rate of focal plane movies")
+config.default("fplane_detrad", 1.2,  "Radius of disk drawn for each detector, in arcmin")
+config.default("fplane_filter", "hpass", "Comma-sep list of filters to apply to focal plane movies")
+def fplane_movie(shape, wcs, loadinfo, comm, inds=None, prefix=None,
+		prealloc=True, dev=None, ignore="recover", dets=None, detids=None, srate=None, detrad=None,
+		filters=None, autocrop=False):
+	srate  = config.get("fplane_srate",  srate)
+	detrad = config.get("fplane_detrad", detrad)*utils.arcmin
+	filters= config.get("fplane_filter", filters).split(",")
 	if prefix is None: prefix = ""
-	# Groups is a list of obsinfo entries that should be mapped jointly
-	# (as a big super-tod with full noise correlations)
-	if joint is None: joint = trivial_joint(obsinfo)
-	# Inds is a list of indices into joint groups, giving which groups this mpi task
-	# should care about
-	if inds is None:
-		# Use the first entry in groups as representative
-		gfirst = np.array([g[0] for g in joint.groups])
-		dist = tiling.distribute_tods_semibrute(obsinfo[gfirst], comm.size)
-		inds = np.where(dist.owner == comm.rank)[0]
+	if inds is None: inds = np.arange(comm.rank, loadinfo.nobs, comm.size)
 	# Set up exception types we will ignore
-	if   ignore == "all":     etypes = (Exception,)
-	elif ignore == "missing": etypes = (utils.DataMissing,)
-	elif ignore == "recover": etypes = (utils.DataMissing, gutils.RecoverableError)
-	elif ignore == "none":    etypes = ()
-	else: raise ValueError("Unrecognized error ignore setting '%s'" % str(ignore))
+	catch = make_catch_list(ignore)
 	if dev is None: dev = device.get_device()
+	obsinfo = loadinfo.obsinfo
 	# Set up memory pools. Setting these up before-hand is
 	# actually more memory-efficient, as long as our estimate is
 	# good.
-	if prealloc and len(inds) > 0:
-		ntot_max = np.max(gutils.obs_group_size(obsinfo, joint.groups, inds=inds, sampranges=joint.sampranges))
-		setup_buffers(dev, ntot_max)
+	if prealloc and len(inds) > 0: setup_buffers(dev, obsinfo[inds], dtype=loadinfo.loader.dtype)
 	# Process our observations
 	for i, ind in enumerate(inds):
-		name   = joint.names[ind]
-		subids = obsinfo.id[joint.groups[ind]]
-		subpre = prefix + name.replace(":","_") + "_"
-		t1     = time.time()
+		id     = obsinfo.id[ind]
+		subpre = prefix + id.replace(":","_") + "_"
+		t1     = dev.time()
 		try:
-			data = loader.load_multi(subids, samprange=joint.sampranges[ind])
-		except etypes as e:
-			L.print("Skipped %s: %s" % (name, str(e)), level=2, color=colors.red)
+			data = loadinfo.load(id, dets=dets, detids=detids)
+		except catch as e:
+			L.print("Skipped %s: %s" % (id, str(e)), level=2, color=colors.red)
 			continue
 		if len(data.errors) > 0:
 			# Partial skip
-			L.print("Skipped parts %s" % str(data.errors[-1]), level=2, color=colors.red)
-		t2    = time.time()
-
-		# Output tod
-		otod = dev.get(gutils.downgrade(data.tod, tdown))
-		dt   = (data.ctime[-1]-data.ctime[0])/(len(data.ctime)-1)
-		twcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[dt*tdown,1])
-		enmap.write_map(subpre + "tod.fits", enmap.enmap(otod, twcs))
-
-		# Output ps
-		ft   = dev.lib.rfft(data.tod)
-		nsamp= data.tod.shape[1]
-		normexp = -1
-		ft  *= nsamp**normexp
-
-		ps   = dev.np.abs(ft)**2
-		ops  = dev.get(gutils.downgrade(ps, fdown)/data.tod.shape[1])
-		df   = 1/(dt*data.tod.shape[1])
-		fwcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[df*fdown,1])
-		enmap.write_map(subpre + "ps.fits", enmap.enmap(ops, fwcs))
-
-		# Output high-res ps for low freq
-		ops  = dev.get(gutils.downgrade(ps, fdown_lowf)/data.tod.shape[1])
-		nbin = utils.floor(fmax_lowf/(df*fdown_lowf))
-		ops  = ops[:,:nbin]
-		fwcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[df*fdown_lowf,1])
-		enmap.write_map(subpre + "ps_lowf.fits", enmap.enmap(ops, fwcs))
-		del ps
-
-		# Output freq corrmat. Uses same resolution as coarse ps
-		ndet, nfreq = ft.shape
-		nbin = utils.floor(fmax_lowf/(df*fdown))
-		bft  = ft[:,:nbin*fdown].reshape(ndet,nbin,fdown)
-		cbft = dev.np.conj(bft)
-		fcov = dev.np.einsum("dbf,ebf->deb",cbft,bft).real
-		v    = dev.np.einsum("ddb->db", fcov)**-0.5
-		fcorr= fcov*v[:,None,:]*v[None,:,:]
-		fwcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[df*fdown,1])
-		enmap.write_map(subpre + "corr_lowf.fits", enmap.enmap(fcorr, fwcs))
-		del bft, cbft
-
-		# Same, but high resolution, for a subset of detectors
-		ndet, nfreq = ft.shape
-		thin = 100
-		nbin = utils.floor(fmax_lowf/(df*fdown_lowf))
-		bft  = ft[:,:nbin*fdown_lowf].reshape(ndet,nbin,fdown_lowf)
-		cbft = dev.np.conj(bft[::thin])
-		fcov = dev.np.einsum("dbf,ebf->deb",cbft,bft).real
-		v    = dev.np.sum(dev.np.abs(bft)**2,-1)**-0.5
-		fcorr= fcov*v[::thin,None,:]*v[None,:,:]
-		fwcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[df*fdown_lowf,1])
-		enmap.write_map(subpre + "corr_lowf2.fits", enmap.enmap(fcorr, fwcs))
-		del bft, cbft
-
-		## Build the noise model
-		#ft2  = ft.copy()
-		#iN   = noise_model.build_fourier(ft2, srate=1/dt, nsamp=data.tod.shape[1])
-		#d2   = dev.np.arange(ndet)
-		#d1   = d2[::thin]
-		#finds= dev.np.arange(nbin*fdown_lowf)
-		#fcov = iN.eval_cov(d1=d1, d2=d2, finds=finds)
-		## Same averaging as we do with the data
-		#fcov = dev.np.sum(fcov.reshape(fcov.shape[:2]+(nbin,fdown_lowf)),-1)
-		## Need the diagonal for normalization
-		#v    = iN.eval_var(d=d2, finds=finds)
-		#v    = dev.np.sum(v.reshape(v.shape[:1]+(nbin,fdown_lowf)),-1)**-0.5
-		#fcorr= fcov*v[::thin,None,:]*v[None,:,:]
-		#fwcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[df*fdown_lowf,1])
-		#enmap.write_map(subpre + "corrmodel_lowf2.fits", enmap.enmap(fcorr, fwcs))
-
-		## Choose a single nmat bin and see what happens there.
-		## Let's try a bin that's wider than the number of detectors to be safe
-		#bi = np.where(iN.bins[:,1]-iN.bins[:,0] > ndet//8)[0][0]
-		#b1, b2 = iN.bins[bi]
-		#debug = bunch.Bunch(bi=bi, bin=iN.bins[bi], freqs=iN.bins[bi]*df,
-		#	V=iN.V[bi], iD=iN.iD[bi], iE=iN.iE[bi], dpre=ft2[:,b1:b2].copy())
-
-		## Try to manually project out the dark modes
-		#dark  = np.array(["DARK" in band for band in data.bands])
-		#light = ~dark
-		#iiN11 = iN.det_slice(light).inv()
-		#d2    = ft2.copy(); d2[light] = 0
-		#ft2[light] += iiN11.apply(iN.apply(d2, nofft=True)[light], nofft=True)
-
-		#debug.dark  = dark
-		#debug.dpost = ft2[:,b1:b2]
-		#bunch.write(subpre + "debug.hdf", debug)
-
-		## Output high-res ps for low freq
-		#ps   = dev.np.abs(ft)**2
-		#ops  = dev.get(gutils.downgrade(ps, fdown_lowf)/data.tod.shape[1])
-		#nbin = utils.floor(fmax_lowf/(df*fdown_lowf))
-		#ops  = ops[:,:nbin]
-		#fwcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[df*fdown_lowf,1])
-		#enmap.write_map(subpre + "ps_deproj.fits", enmap.enmap(ops, fwcs))
-		#del ps
-
-		#nbin = utils.floor(fmax_lowf/(df*fdown_lowf))
-		#bft  = ft[:,:nbin*fdown_lowf].reshape(ndet,nbin,fdown_lowf)
-		#cbft = dev.np.conj(bft[::thin])
-		#fcov = dev.np.einsum("dbf,ebf->deb",cbft,bft).real
-		#v    = dev.np.sum(dev.np.abs(bft)**2,-1)**-0.5
-		#fcorr= fcov*v[::thin,None,:]*v[None,:,:]
-		#fwcs = wcsutils.explicit(crval=[0,0], crpix=[1,1], cdelt=[df*fdown_lowf,1])
-		#enmap.write_map(subpre + "corr_deproj.fits", enmap.enmap(fcorr, fwcs))
-
-		dev.garbage_collect()
+			L.print("Skipped parts %s" % errors.format_multi_exception(data.errors), level=2, color=colors.red)
+		t2 = dev.time()
+		# We usually want to downsample quite a lot to avoid the movies being uselessly slow
+		# TODO: Should move this into gutils or something
+		ndet, insamp = data.tod.shape
+		israte = (insamp-1)/(data.ctime[-1]-data.ctime[0])
+		onsamp = utils.nint(insamp * srate/israte)
+		ft     = dev.pools["ft"].empty((ndet,insamp//2+1), utils.complex_dtype(data.tod.dtype))
+		dev.lib.rfft(data.tod, ft)
+		otod   = dev.pools["tod"].empty((ndet,onsamp), data.tod.dtype)
+		dev.lib.irfft(ft[:,:onsamp//2+1], otod)
+		otod  /= onsamp
+		t3 = dev.time()
+		# Apply filters
+		for filtname in filters:
+			print("Applying filter", filtname)
+			if   filtname == "common": otod -= dev.np.mean(otod,0)
+			elif filtname == "detoff": otod -= dev.np.median(gutils.downgrade(otod, 10),-1)[:,None]
+			elif filtname == "hpass" : gutils.highpass(otod, fknee=0.1, srate=srate, dev=dev, pool=dev.pools["ft"], inplace=True)
+			else: raise ValueError("Unknown focal plane movie filter '%s'" % str(filtname))
+		# TODO: Translate cuts and use them to mask!
+		ocuts = data.cuts.resample(onsamp).simplify()
+		ocuts.clear(otod, dev=dev)
+		# Set up video frame template
+		_, domains = enmap.distance_from(shape, wcs, data.point_offset.T, domains=True, rmax=detrad)
+		if autocrop: domains = domains.autocrop(value=-1)
+		t4 = dev.time()
+		# Build the video in blocks, so we don't run out of memory. Each video frame will typically
+		# be much bigger than a tod sample, e.g. 1000x1000 vs. 10k, so even though we've downsampled,
+		# it will still be big. Estimate a block size that will make each video block no bigger than
+		# the downsampled tod
+		bsize = onsamp*ndet//domains.size
+		tproj  = 0
+		twrite = 0
+		for bi, b1 in enumerate(np.arange(0, onsamp, bsize)):
+			t5 = dev.time()
+			b2 = min(b1+bsize, onsamp)
+			blockpre = subpre + "%03d_" % bi
+			# Build the video from the downsampled tod
+			with dev.pools["ft"].as_allocator():
+				gdomains= dev.np.array(domains)
+				fplane  = dev.np.moveaxis(otod[gdomains,b1:b2], -1, 0)
+				fplane *= gdomains>=0
+			t6 = dev.time()
+			# Back to cpu and output
+			fplane = enmap.ndmap(dev.get(fplane), wcs)
+			print("Writing", blockpre + "fplane.fits")
+			enmap.write_map(blockpre + "fplane.fits", fplane)
+			t7 = dev.time()
+			del fplane
+			tproj  += t6-t5
+			twrite += t7-t6
 		del data
-		t3    = time.time()
-		L.print("Processed %s in %6.3f. Read %6.3f Add %6.3f" % (name, t3-t1, t2-t1, t3-t2), level=2)
+		tread = t2-t1
+		tdown = t3-t2
+		L.print("Processed %s in %6.3f. Read %6.3f down %6.3f proj %6.3f write %6.3f" % (id, t7-t1, tread, tdown, tproj, twrite), level=2)
 
-def setup_buffers(dev, ntot, dtype=np.float32, ndet_guess=1000):
-	"""Pre-allocate memory buffers for mapmaking. Pass in the worst-case
-	ntot = ndet*nsamp.
+config.default("taskdist", "ra", "Method used to assign tods to mpi tasks")
+def distribute_tasks(obsinfo, comm, taskdist=None):
+	# FIXME: This doesn't know about the coordinate system we're using!
+	# It assumes equatorial coordinates.
+	taskdist = config.get("taskdist", taskdist)
+	weight   = obsinfo.ndet.astype(int)*obsinfo.nsamp
+	if taskdist == "simple":
+		dist = tiling.distribute_tods_simple(obsinfo, comm.size)
+	elif taskdist == "ra0":
+		dist = tiling.distribute_tods_ra_plain(obsinfo, comm.size)
+	elif taskdist == "ra":
+		dist = tiling.distribute_tods_ra(obsinfo, comm.size, weight)
+	elif taskdist == "semibrute":
+		dist = tiling.distribute_tods_semibrute(obsinfo, comm.size, weight)
+	else:
+		raise ValueError("Unrecognized task distribution method '%s'" % str(taskdist))
+	inds = np.where(dist.owner == comm.rank)[0]
+	return inds
 
-	Pre-allocation isn't really necessary,
-	but automatically growing the buffers has some overhead, and I've unexpectedly
-	run out of memory when not doing this. This should be investigated futher.
-
-	This function will need to be updated if which memory pools are used is changed."""
-	# These are the big ones
-	ctype = utils.complex_dtype(dtype)
-	ftot = ntot//2 + ndet_guess
-	dev.pools["pointing"]   .empty((3, ntot), dtype=dtype)
-	dev.pools["tod"]        .empty(ntot, dtype=dtype)
-	dev.pools["ft" ]        .empty(ftot, dtype=ctype)
-	dev.pools["fft_scratch"].empty(ftot, dtype=ctype)
-	dev.pools.reset()
-	# The remaining are:
-	# * plan
-	# * cut
-	# * sky_iwork
-	# * sky_owork
-	# * nmat_work
-	# We don't have good estimates for these, so we don't pre-allocate them.
-	# But they should be small
-
-def trivial_joint(obsids):
-	"""Make a group-info corresponding to a no grouping"""
-	groups=[[i] for i in range(len(obsids))]
-	return bunch.Bunch(groups=groups, names=obsids.id, sampranges=[None for i in range(len(obsids))])
+# This should be moved into mapmaker.prealloc and signal.prealloc at some point,
+# similarly to how the loaders do it
+def setup_buffers(dev, obsinfo, dtype=np.float32, nopoint=False):
+	# +2 to also fit fft version
+	nflat = np.max(obsinfo.ndet*(obsinfo.nsamp+2), initial=0)
+	dev.pools["tod"]        .empty(nflat,     dtype=dtype)
+	dev.pools["ft"]         .empty(nflat,     dtype=dtype)
+	dev.pools["fft_scratch"].empty(nflat,     dtype=dtype)
+	if not nopoint:
+		dev.pools["pointing"] .empty((3,nflat), dtype=dtype)
 
 # Zippers
 # These package our degrees of freedomf or the CG solver

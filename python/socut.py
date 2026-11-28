@@ -30,6 +30,8 @@ class Simplecut:
 		self.lens   = np.asarray(lens,   np.int32)
 		self.nsamp  = nsamp # not *really* necessary, but nice to have
 		self.ndet   = ndet if ndet is not None else np.max(self.dets)+1
+	@staticmethod
+	def empty(ndet, nsamp): return Simplecut(ndet=ndet, nsamp=nsamp)
 	@property
 	def shape(self): return (self.ndet, self.nsamp)
 	@property
@@ -50,6 +52,7 @@ class Simplecut:
 		yield self.dets
 		yield self.starts
 		yield self.lens
+	def to_simple(self): return self
 	def to_sampcut(self):
 		ranges = np.zeros((self.nrange,2),np.int32)
 		ranges[:,0] = self.starts
@@ -60,6 +63,20 @@ class Simplecut:
 	def merge(cuts):
 		# Currently implemented via Sampcut
 		return Sampcut.merge([cut.to_sampcut() for cut in cuts]).simplify().to_simple()
+	@staticmethod
+	def from_mask(mask):
+		"""Construct from binary mask. Inefficient"""
+		ndet, nsamp = mask.shape
+		edge  = np.zeros_like(mask[:,:1])
+		mask  = np.concatenate([edge,mask,edge],1)
+		diffs = np.diff(mask,axis=1)
+		dets, edges = np.where(diffs)
+		dets   = dets[0::2]
+		starts = edges[0::2]
+		lens   = edges[1::2]-starts
+		return Simplecut(dets, starts, lens, nsamp=nsamp, ndet=ndet)
+	def simplify(self): return self.to_sampcut().simplify().to_simple()
+	def pad(self, n): return self.to_sampcut().pad(n).to_simple()
 	@staticmethod
 	def detcat(cuts):
 		"""Concatenate list of cuts in detector direction."""
@@ -73,8 +90,8 @@ class Simplecut:
 		dets, starts, lens = map(np.concatenate, [dets,starts,lens])
 		return Simplecut(dets, starts, lens, ndet=dcum, nsamp=cut.nsamp)
 	def resample(self, n):
-		starts = utils.floor(self.starts*n/self.nsamp)
-		ends   = utils.ceil ((self.starts+self.lens-1)*n/self.nsamp+1)
+		starts = utils.floor(self.starts.astype(np.int64)*n/self.nsamp).astype(np.int32)
+		ends   = utils.ceil (((self.starts.astype(np.int64)+self.lens-1)*n/self.nsamp+1).astype(np.int32))
 		ends   = np.minimum(ends, n)
 		lens   = ends-starts
 		return Simplecut(dets=self.dets, starts=starts, lens=lens, ndet=self.ndet, nsamp=n)
@@ -90,8 +107,8 @@ class Simplecut:
 		return self.to_device(dev=dev).gapfill(tod, w=w)
 	def clear(self, tod, dev=None):
 		return self.to_device(dev=dev).clear(tod)
-	def insert(self, tod, vals, dev=None):
-		return self.to_device(dev=dev).insert(tod, vals)
+	def insert(self, tod, vals, add=False, dev=None):
+		return self.to_device(dev=dev).insert(tod, vals, add=add)
 	def extract(self, tod, out=None, dev=None):
 		return self.to_device(dev=dev).extract(tod, out=out)
 	# These helpers are used by the helper class Devicecut
@@ -109,11 +126,13 @@ class Simplecut:
 			out[inside  ,1,1] = np.minimum(out[inside  ,1,1],out[inside+1,0,1])
 		return out
 	def _index_map(self, borders):
+		"""[nrange,{det,left1,left2,right1,right2}]"""
 		index_map        = np.zeros((self.nrange,5), np.int32)
 		index_map[:,0]   = self.dets
 		index_map[:,1:]  = borders.reshape(self.nrange,4)
 		return index_map
 	def _index_map2(self, skip_r0=False):
+		"""[nrange,{det,det0,i1,i2}]"""
 		index_map2 = np.zeros((self.nrange,4), np.int32)
 		index_map2[:,0]  = self.dets
 		# A bit cumbersome to get the index of each range's first det-sibling
@@ -121,10 +140,10 @@ class Simplecut:
 			nper = np.bincount(self.dets, minlength=self.ndet)
 			offs = gutils.cumsum0(nper)
 			index_map2[:,1] = np.repeat(offs, nper)
-		index_map2[:,1]  = self.dets
 		index_map2[:,2]  = self.starts
 		index_map2[:,3]  = self.starts+self.lens
 		return index_map2
+	def export(self): return np.array([self.dets, self.starts, self.lens], dtype=np.int32).reshape(3,-1).T
 
 # This class represents cut ranges relative to the tod start, after
 # any offsets in the OffsetAxis in the axismanager have been applied.
@@ -136,15 +155,15 @@ class Sampcut:
 	gapfilling, dejumping etc. are provided, but are implemented by
 	converting to Simplecut and then to Devicecut, so working direclty with
 	Devicecut is more efficient."""
-	def __init__(self, bins=None, ranges=None, nsamp=0):
-		if bins   is None: bins   = np.zeros((0,2),np.int32)
+	def __init__(self, bins=None, ranges=None, nsamp=0, ndet=0):
+		if bins   is None: bins   = np.zeros((ndet,2),np.int32)
 		if ranges is None: ranges = np.zeros((0,2),np.int32)
 		self.bins   = np.asarray(bins,   dtype=np.int32) # (ndet,  {from,to})
 		self.ranges = np.asarray(ranges, dtype=np.int32) # (nrange,{from,to})
 		self.nsamp  = nsamp # not *really* necessary, but nice to have
 	def __getitem__(self, sel):
 		"""Extract a subset of detectors and/or samples. Always functions
-		as a slice, so the reslut is a new Sampcut. Only standard slicing is
+		as a slice, so the result is a new Sampcut. Only standard slicing is
 		allowed in the sample direction - no direct indexing or indexing by lists."""
 		if not isinstance(sel, tuple): sel = (sel,)
 		if len(sel) == 0: return self
@@ -168,6 +187,8 @@ class Sampcut:
 	def shape(self): return (len(self.bins),self.nsamp)
 	@property
 	def nrange(self): return len(self.ranges)
+	@property
+	def ndet(self): return len(self.bins)
 	def sum(self):
 		"""Count cut samples per detector"""
 		nper   = self.ranges[:,1]-self.ranges[:,0]
@@ -177,14 +198,45 @@ class Sampcut:
 	def simplify(self):
 		bins, ranges = _simplify_cuts(self.bins, self.ranges)
 		return Sampcut(bins, ranges, nsamp=self.nsamp)
+	def pad(self, n):
+		"""Return a version of this Sampcut padded with n extra cut samples"""
+		current = Sampcut(bins=self.bins, ranges=self.ranges, nsamp=self.nsamp+n)
+		bins    = np.zeros((self.ndet,2),np.int32)
+		bins[:,0] = np.arange(self.ndet)
+		bins[:,1] = bins[:,0]+1
+		ranges  = np.zeros((self.ndet,2),np.int32)
+		ranges[:,0] = self.nsamp
+		ranges[:,1] = self.nsamp+n
+		extra   = Sampcut(bins=bins, ranges=ranges, nsamp=self.nsamp+n)
+		return merge_sampcuts([current,extra])
 	def range_dets(self):
 		bind  = np.full(len(self.ranges),-1,np.int32)
 		for bi, bin in enumerate(self.bins):
 			bind[bin[0]:bin[1]] = bi
 		return bind
+	def invert(self):
+		"""Assumes sorted"""
+		obins, oranges = [], []
+		for di, (b1,b2) in enumerate(self.bins):
+			n  = b2-b1
+			o1 = len(oranges)
+			# Nothing cut → everything cut
+			if n == 0: oranges.append((0, self.nsamp))
+			else:
+				# Handle first
+				oranges.append((0, self.ranges[b1,0]))
+				# The middle part
+				for b in range(b1,b2-1):
+					oranges.append((self.ranges[b,1], self.ranges[b+1,0]))
+				# And the end
+				oranges.append((self.ranges[b2-1,1], self.nsamp))
+			o2 = len(oranges)
+			obins.append((o1,o2))
+		return Sampcut(bins=obins, ranges=oranges, nsamp=self.nsamp)
 	@staticmethod
 	def merge(cuts):
 		return merge_sampcuts(cuts)
+	def to_sampcut(self): return self
 	def to_simple(self):
 		ndet, nsamp = self.shape
 		dets = self.range_dets()
@@ -203,8 +255,8 @@ class Sampcut:
 		return self.to_device(dev=dev).gapfill(tod, w=w)
 	def clear(self, tod, dev=None):
 		return self.to_device(dev=dev).clear(tod)
-	def insert(self, tod, vals, dev=None):
-		return self.to_device(dev=dev).insert(tod, vals)
+	def insert(self, tod, vals, add=False, dev=None):
+		return self.to_device(dev=dev).insert(tod, vals, add=add)
 	def extract(self, tod, out=None, dev=None):
 		return self.to_device(dev=dev).extract(tod, out=out)
 
@@ -241,16 +293,23 @@ class Devicecut:
 			self._ncutsamps = int(self.offs[-1] + self.lens[-1])
 		return self._ncutsamps
 	def dejump(self, tod, w=10):
-		return self._deglitch(tod, self.dev.lib.dejump, w=w)
+		bvals = self._deglitch_helper(tod, w=w)
+		with bench.mark("deglitch core", tfun=self.dev.time):
+			self.dev.lib.dejump(tod, bvals, self.index_map2)
+		return tod
 	def gapfill(self, tod, w=10):
-		return self._deglitch(tod, self.dev.lib.gapfill, w=w, skip_r0=True)
+		bvals = self._deglitch_helper(tod, w=w, skip_r0=True)
+		bvals = debias_slope(bvals, self.index_map[:,1:])
+		with bench.mark("deglitch core", tfun=self.dev.time):
+			self.dev.lib.gapfill(tod, bvals, self.index_map2)
+		return tod
 	def clear(self, tod):
 		self.dev.lib.clear_ranges(tod, self.dets, self.starts, self.lens)
 		return tod
-	def insert(self, tod, vals):
+	def insert(self, tod, vals, add=False):
 		if self.offs is None:
 			self.offs = self.dev.np.asarray(gutils.cumsum0(self.lens), np.int32)
-		self.dev.lib.insert_ranges(tod, vals, self.offs, self.dets, self.starts, self.lens)
+		self.dev.lib.insert_ranges(tod, vals, self.offs, self.dets, self.starts, self.lens, add=add)
 		return tod
 	def extract(self, tod, out=None):
 		if self.offs is None:
@@ -260,7 +319,7 @@ class Devicecut:
 		self.dev.lib.extract_ranges(tod, out, self.offs, self.dets, self.starts, self.lens)
 		return out
 	# Helpers
-	def _deglitch(self, tod, fun, w=10, skip_r0=False):
+	def _deglitch_helper(self, tod, w=10, skip_r0=False):
 		# Define sample ranges just before and after each
 		# cut, where we will measure a mean value for dejumping
 		if self.borders is None or w != self.prev_w:
@@ -277,15 +336,28 @@ class Devicecut:
 		with bench.mark("get_border_means", tfun=self.dev.time):
 			bvals = self.dev.np.zeros((self.nrange,2), tod.dtype)
 			self.dev.lib.get_border_means(bvals, tod, self.index_map)
-		# Use them to deglitch
-		with bench.mark("deglitch core", tfun=self.dev.time):
-			fun(tod, bvals, self.index_map2)
-		return tod
+		return bvals
+
+def debias_slope(bvals, bins):
+	"""Given bvals[nrange,{left,right}] and bins[nrange,{ileft1,ileft2,iright1,iright2}],
+	where bvals[i,0] = mean(tod[i,ileft1:ileft2]) etc. return what bvals would have been
+	if the bin widths had been zero, assuming a linear trend."""
+	leff  = (bins[:,0]+bins[:,1]-1)/2
+	reff  = (bins[:,2]+bins[:,3]-1)/2
+	reff  = np.maximum(reff, leff+1)
+	diff  = reff-leff
+	lx    = (bins[:,1]-1-leff)/(reff-leff)
+	rx    = (bins[:,2]  -leff)/(reff-leff)
+	ovals = bvals.copy()
+	ovals[:,0] = bvals[:,0]*(1-lx)+bvals[:,1]*lx
+	ovals[:,1] = bvals[:,0]*(1-rx)+bvals[:,1]*rx
+	return ovals
 
 def merge_sampcuts(cuts):
 	"""Get the union of the given list of Sampcuts"""
 	# 1. Flatten each cut. After this, franges will contain
 	# a concatenated but not sorted set of flattened cuts.
+	cuts = [cut.simplify() for cut in cuts]
 	ndet = len(cuts[0].bins)
 	nsamp= cuts[0].nsamp
 	N    = nsamp+1 # +1 to avoid merging across dets
@@ -299,7 +371,7 @@ def merge_sampcuts(cuts):
 	# where this is nonzero. We flatten franges because we will
 	# make a running tally of how many cut starts/ends we have encountred.
 	franges = np.concatenate(franges).reshape(-1)
-	if franges.size == 0: return Sampcut(nsamp=nsamp)
+	if franges.size == 0: return Sampcut(ndet=ndet, nsamp=nsamp)
 	# FIXME: Handle everything cut-case
 	vals    = np.zeros(franges.shape,np.int32)
 	vals[0::2] =  1
@@ -352,6 +424,6 @@ def _simplify_cuts(bins, ranges):
 				oranges.append(ranges[ri])
 		obins.append((o1,o2))
 		o1 = o2
-	obins = np.array(obins, np.int32).reshape((-1,2))
+	obins = np.array(obins, np.int32).reshape((len(bins),2))
 	oranges = np.array(oranges, np.int32).reshape((-1,2))
 	return obins, oranges

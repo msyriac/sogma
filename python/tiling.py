@@ -108,6 +108,7 @@ class TileDistribution:
 		self.ncomp  = 3
 		self.tsize  = self.ncomp*np.prod(self.tshape)
 		self.dev    = dev or device.get_device()
+		self.comm   = comm
 		# Shortcut, since we'll be referring to it a lot
 		lp = local_pixelization
 		# Our geometry
@@ -125,7 +126,7 @@ class TileDistribution:
 		# latter could be part of
 		self.work  = bunch.Bunch(lp=lp)
 		self.work.cell_inds = lp.cell_offsets_cpu//self.tsize
-		self.work.ntile     = np.sum(self.work.cell_inds>=0)
+		self.work.ntile     = int(np.sum(self.work.cell_inds>=0))
 		self.work.shape     = (self.work.ntile,self.ncomp)+self.tshape
 		# Set up the distributed tile tiling
 		downer    = distribute_global_tiles_exposed_simple(self.work.cell_inds, comm)
@@ -200,6 +201,7 @@ class TileDistribution:
 				submap[sub.rinds[0],sub.rinds[1]] = rbuf
 				# We have [nty,ntx,...,y,x] and want [...,nty,y,ntx,x]
 				submap = np.moveaxis(submap, (0,1), (-4,-2))
+				# Go to [...,nty*y,ntx*x]
 				submap = submap.reshape(submap.shape[:-4]+(submap.shape[-4]*submap.shape[-3],submap.shape[-2]*submap.shape[-1]))
 				# sub.obox will not have negative values or wrapping issues the way we have
 				# constructed things here
@@ -209,6 +211,30 @@ class TileDistribution:
 				omap[...,oy1:oy2,ox1:ox2] += submap[...,iy1:iy2,ix1:ix2]
 		if self.ompi.comm.rank == 0:
 			return omap
+	def omap2dmap(self, map, dmap=None, root=0):
+		"""Transfer from enmap map to a distributed map dmap"""
+		# To make the correspondence with dmap2omap clearer, I keep the i/o r/s
+		# prefixes the same here instead of flipping them.
+		if dmap is None: dmap = self.dmap(dtype=map.dtype, ncomp=map.shape[-3])
+		tsize = np.prod(dmap.shape[1:])
+		for i, sub in enumerate(self.ompi.subs):
+			if self.ompi.comm.rank == 0:
+				(iy1,ix1),(iy2,ix2) = sub.ibox
+				(oy1,ox1),(oy2,ox2) = sub.obox
+				submap = np.zeros(map.shape[:-2]+(sub.onty*self.tshape[0],sub.ontx*self.tshape[1]), map.dtype)
+				submap[...,iy1:iy2,ix1:ix2] = map[...,oy1:oy2,ox1:ox2]
+				# [...,nty*y,ntx*nx] → [...,nty,y,ntx,x]
+				submap = submap.reshape(submap.shape[:-2]+(sub.onty,self.tshape[0],sub.ontx,self.tshape[1]))
+				# [...,nty,y,ntx,x] → [nty,ntx,...,y,x]
+				submap = np.moveaxis(submap, (-4,-2), (0,1))
+				rbuf = submap[sub.rinds[0],sub.rinds[1]]
+			else:
+				rbuf = None
+			sbuf = np.zeros(sub.rtot*tsize, map.dtype)
+			rinfo= (sub.rcount*tsize, sub.roffs*tsize)
+			sub.comm.Scatterv((rbuf, rinfo), sbuf, root=root)
+			dmap[sub.sinds] += sbuf.reshape((len(sub.sinds),)+dmap.shape[1:])
+		return dmap
 	@property
 	def oshape(self): return (self.work.ntile,self.ncomp,self.tshape[0],self.tshape[1])
 	@property
@@ -216,9 +242,35 @@ class TileDistribution:
 	def dmap(self, dtype=np.float32, ncomp=3): return np.zeros(self.dshape, dtype)
 	def wmap(self, dtype=np.float32, ncomp=3): return np.zeros(self.oshape, dtype)
 	def gwmap(self, buf=None, dtype=np.float32, reset=True):
+		from .logging import L
+		L.print("gwmap self.work.shape %s reset %d" % (str(self.work.shape), reset), level=3)
 		if buf: arr = buf.zeros(self.work.shape, dtype, reset=reset)
 		else:   arr = self.dev.np.zeros(self.work.shape, dtype)
 		return self.dev.lib.LocalMap(self.work.lp, arr)
+	# How to get the coordinates of each cell we own. Sadly cumbersome because
+	# of the messy structure in this class.
+	# 1. shape, wcs is the fullsky geometry that we're tiling
+	# 2. downer[ty,tx] is the owner of fullsky[ty*tsize:(ty+1)*tsize,tx*tsize:(tx+1)*tsize]
+	# 3. corners = np.array(np.where(downer==comm.rank)).T*tsize are the corner coordinates
+	#    of each of the tiles we own
+	# 4. We assume car, so given tpix = np.mgrid[:tsize,:tsize], the coordinate of each
+	#    tile-pixel will be tpix*wcs.wcs.cdelt[1::-1,None,None]
+	def dpixmap(self):
+		"""Return the global pixel-coordinates of each pixel in our dmap
+		as pixmap[{y,x},ntile,ny,nx]"""
+		corners = np.array(np.where(self.dist.owner==self.comm.rank))*np.array(self.tshape)[:,None]
+		relpix  = np.mgrid[:self.tshape[0],:self.tshape[1]]
+		return corners[:,:,None,None]+relpix[:,None,:,:]
+	def dposmap(self):
+		"""Returns the global sky-coordinates of each pixel in our dmap
+		as posmap[{dec,ra},ntile,ny,nx].
+		Assumes CAR! Could easily be generalized"""
+		assert self.wcs.wcs.ctype[0][-3:] == "CAR"
+		posmap  = self.dpixmap().astype(float)
+		posmap -= self.wcs.wcs.crpix[1::-1,None,None,None]
+		posmap *= self.wcs.wcs.cdelt[1::-1,None,None,None]*utils.degree
+		posmap += self.wcs.wcs.crval[1::-1,None,None,None]*utils.degree
+		return posmap
 
 def build_dist_tiling(dist_owner, comm, tsize=1):
 	dist = bunch.Bunch(owner=dist_owner)
@@ -422,7 +474,41 @@ def distribute_tods_simple(obsinfo, nsplit):
 		weights = np.ones(nsplit),
 	)
 
-def distribute_tods_semibrute(obsinfo, nsplit, npass=2, niter=10, verbose=False):
+def distribute_tods_ra_plain(obsinfo, nsplit, verbose=False):
+	"""Split tods by the typical ra value without weighting."""
+	ra     = np.mean(obsinfo.sweep[:,:,0],-1)
+	order  = np.argsort(ra)
+	owner  = np.zeros(len(obsinfo),int)
+	owner[order] = np.arange(len(obsinfo))*nsplit//len(obsinfo)
+	return bunch.Bunch(
+		owner   = owner,
+		weights = np.ones(nsplit),
+	)
+
+def distribute_tods_ra(obsinfo, nsplit, weight, verbose=False):
+	"""Split tods by the typical ra value. This isn't optimal, but it's
+	fast and robust, unlike distribute_tods_semibrute, that sometimes fails
+	and leaves things very unbalanced. This version tries to keep the total
+	number of det-samples per split the same."""
+	ntod  = len(obsinfo)
+	# Handle special cases
+	if nsplit == 1: return bunch.Bunch(owner=np.zeros(ntod,int), weight=np.ones(ntod))
+	if ntod <= nsplit: return bunch.Bunch(owner=np.arange(ntod), weight=np.ones(ntod))
+	ra     = np.mean(obsinfo.sweep[:,:,0],-1)
+	# Hand out blocks in ra-sorted space
+	order  = np.argsort(ra)
+	cweight= np.cumsum(weight[order])
+	owner  = np.zeros(ntod,int)
+	owner[order] = np.minimum(utils.floor(cweight*nsplit/cweight[-1]),nsplit-1)
+	# If any ends up empty, just fall back to unweighted
+	nper   = np.bincount(owner, minlength=nsplit)
+	if np.any(nper==0):
+		owner = np.arange(len(weight))*nsplit//len(weight)
+	nper   = np.bincount(owner, minlength=nsplit)
+	wper   = np.bincount(owner, weight, minlength=nsplit)
+	return bunch.Bunch(owner=owner, weights=wper)
+
+def distribute_tods_semibrute(obsinfo, nsplit, weight, npass=2, niter=10, verbose=False):
 	"""Split into nsplit groups such that the groups are
 	are approximately maximally-separated in state-space,
 	and each group has approximately the same weight.
@@ -441,7 +527,6 @@ def distribute_tods_semibrute(obsinfo, nsplit, npass=2, niter=10, verbose=False)
 	pos   = np.array([obsinfo.sweep[:,:,1],obsinfo.sweep[:,:,0]]) # [{y,x},ntod,npoint]
 	state = np.moveaxis(pos,1,0).reshape(ntod,-1) # [ntod,ncoord]
 	# TODO: Do I need to unwind state here?
-	weight= obsinfo.ndet*obsinfo.nsamp
 	# Start from the point with the lowest state-sub
 	refs, dists  = find_refs_rimwise(state, nsplit)
 	gid, gweight = assign_to_group_semibrute(dists, weight, nsplit, niter=niter, state=state, verbose=verbose)
@@ -532,6 +617,10 @@ def enmap2lmap(map, tshape=(64,64), ncomp=3, dev=None):
 	like projecting a per-obs mask to time domain in order
 	to construct cuts."""
 	if dev is None: dev = device.get_device()
+	# Flatten input map pre-dimensions, so we can get incomp, which we will
+	# need to make sure only the T component of the output gets populated if
+	# the input map is T-only, instead of broadcasting to TQU as it otherwise would
+	map = map.preflat
 	fshape, fwcs, pixbox = infer_fullsky_geometry(map.shape, map.wcs)
 	# Set up the tiling. Have to keep track of the global tiling
 	# and the part we will actually allocate. First the global part
@@ -548,7 +637,7 @@ def enmap2lmap(map, tshape=(64,64), ncomp=3, dev=None):
 	# our local-map cells later
 	buf = np.zeros((ncomp,tinfo.nty,tshape[0],tinfo.ntx,tshape[1]),map.dtype)
 	b2d = buf.reshape(ncomp,tinfo.nty*tshape[0],tinfo.ntx*tshape[1])
-	b2d[:,tinfo.ibox[0,0]:tinfo.ibox[1,0],tinfo.ibox[0,1]:tinfo.ibox[1,1]] = map
+	b2d[:len(map),tinfo.ibox[0,0]:tinfo.ibox[1,0],tinfo.ibox[0,1]:tinfo.ibox[1,1]] = map
 	# Reshape and then move it to the device
 	buf = np.moveaxis(buf, (0,1,2,3,4), (2,0,3,1,4))
 	buf = buf.reshape(ncell,ncomp,tshape[0],tshape[1])
